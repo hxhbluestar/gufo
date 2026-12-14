@@ -1,9 +1,8 @@
+#include <cstdint>
+#include <cstdlib>
 #include <gufo/ext/generated/qwen_constants.hpp>
 #include <gufo/ext/registry.hpp>
 #include <gufo/ext/text.hpp>
-
-#include <cstdint>
-#include <cstdlib>
 
 namespace {
 

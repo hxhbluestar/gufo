@@ -595,7 +595,8 @@ void TestBf16RecurrentMemoryAndSnapshot() {
     const auto elements = 2 * arena->GetAttentionKvPlaneElements();
     if (arena->d_attention_kv_f16)
       HIP_CHECK(hipMemsetAsync(arena->d_attention_kv_f16, 0,
-                               elements * sizeof(std::uint16_t), arena->stream));
+                               elements * sizeof(std::uint16_t),
+                               arena->stream));
     else
       HIP_CHECK(hipMemsetAsync(arena->d_kv_cache, 0, elements * sizeof(float),
                                arena->stream));
