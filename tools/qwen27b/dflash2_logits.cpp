@@ -101,13 +101,17 @@ struct Compare {
 int main(int argc, char** argv) try {
   if (argc < 5) {
     std::cerr << "usage: dflash2_logits MODEL REFERENCE "
-                 "ref|compare|wide-split|wide-batch HISTORIES [CAP FEATURES]\n";
+                 "ref|compare|wide-split|wide-batch HISTORIES [--single | CAP "
+                 "FEATURES]\n";
     return 1;
   }
   const std::string mode(argv[3]);
   const bool serial = mode == "ref";
   const bool split = mode == "wide-split";
   const bool wide = split || mode == "wide-batch";
+  const bool single = !wide && argc == 6 && std::string(argv[5]) == "--single";
+  if (!wide && !single && argc != 5)
+    throw std::runtime_error("expected --single or no extra arguments");
   if (!wide && !serial && mode != "compare")
     throw std::runtime_error("invalid check mode");
   if (wide && argc != 7)
@@ -129,11 +133,11 @@ int main(int argc, char** argv) try {
   if (!model)
     throw std::runtime_error(error);
   constexpr std::array<std::uint32_t, 5> layers{6, 20, 34, 48, 62};
-  constexpr int n = 8;
-  std::array<std::unique_ptr<Executor>, n> ex;
-  std::array<std::unique_ptr<gufo::hip::QwenGpuSnapshot>, n> snap;
-  std::array<Chunk, n> ids;
-  std::array<unsigned, n> pre{};
+  const int n = single ? 1 : 8;
+  std::vector<std::unique_ptr<Executor>> ex(n);
+  std::vector<std::unique_ptr<gufo::hip::QwenGpuSnapshot>> snap(n);
+  std::vector<Chunk> ids(n);
+  std::vector<unsigned> pre(n);
   std::ifstream prompts(argv[4]);
   for (int i = 0; i < n; ++i) {
     auto& e = ex[i];
@@ -141,9 +145,9 @@ int main(int argc, char** argv) try {
     e->SetPromptHiddenCapture(true, layers);
     std::string s;
     if (!std::getline(prompts, s) || s.empty())
-      throw std::runtime_error("need eight histories");
+      throw std::runtime_error("missing input history");
     ids[i] = e->GetTokenizer().Encode(s);
-    pre[i] = (i < 4 ? 40U + 33 * i : 1019U);
+    pre[i] = (!single && i < 4 ? 40U + 33 * i : 1019U);
     if (ids[i].size() < pre[i] + 68)
       throw std::runtime_error("fixture too short " +
                                std::to_string(ids[i].size()));
@@ -163,7 +167,10 @@ int main(int argc, char** argv) try {
                                              {4, 4, 48, 4},
                                              {1, 2, 4, 4, 5, 7, 9, 32},
                                              {17, 9, 19, 19}};
-  if (wide) {
+  if (single) {
+    // The same history changed its top token in both widths in the full run.
+    configs = {{48}, {32}};
+  } else if (wide) {
     const auto cap = std::stoi(argv[5]);
     if (cap != 80 && cap != 96)
       throw std::runtime_error("unsupported wide cap");

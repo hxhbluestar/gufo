@@ -92,6 +92,23 @@ def main():
             if r["top_equal"] == "0":
                 print("  changed argmax", *(k + "=" + r[k] for k in ("case", "row", "context", "width")))
 
+    replay = defaultdict(list)
+    for row in read("single-history.csv"):
+        replay[row["check"]].append(row)
+    expected = {"batched-strict": (83, 83), "accelerated": (81, 0),
+                "accelerated-matched": (83, 1), "threshold1024": (83, 1),
+                "no-padding": (81, 0), "min64": (81, 0)}
+    require(replay.keys() == expected.keys(), "missing single-history comparisons")
+    print("single history, 83 rows per check")
+    for name, rows in replay.items():
+        flips = [(r["context"], r["width"], r["ref_top"], r["top"])
+                 for r in rows if r["ref_top"] != r["top"]]
+        score = (len(rows) - len(flips), sum(int(r["byte_equal"]) for r in rows))
+        require(len(rows) == 83 and score == expected[name], (name, score))
+        if flips:
+            require(flips == [("1029", w, "16236", "50056") for w in ("48", "32")], flips)
+        print(name, len(rows), *score)
+
 
 if __name__ == "__main__":
     main()

@@ -34,7 +34,7 @@ Run `python3 tools/qwen27b/check_dflash2_experiment.py` from this branch. It use
 
 - [Runs](artifacts/gfx1151-dflash2/runs.csv) gives each measurement, ordered request SHA-256, mean power in W, GPU clock in MHz and VCN utilization in percent. Hash the original request strings in start order, each followed by a newline.
 - [Requests](artifacts/gfx1151-dflash2/requests.csv) gives relative start and finish times. `body` and `reasoning` flag nonempty streams. `same_completion` compares the prototype to the seeded upstream run, including the reasoning stream and length. A blank means unpaired.
-- [Numerical checks](artifacts/gfx1151-dflash2/logits.csv) gives per-position comparisons. No prompts, completions or model files are included.
+- [Numerical checks](artifacts/gfx1151-dflash2/logits.csv) gives per-position comparisons. The extracts omit benchmark prompts, completions and model files.
 
 Wall output divides all generated tokens, including reasoning, by the interval from the first scored request starting to the last finishing. Prompt processing divides total input tokens by summed server prompt time. TTFT ends at the first streamed chunk. For each request, TPOT is (latency − TTFT) / (output tokens − 1). Client decode averages individual reciprocal TPOTs. Server decode averages individual output counts divided by server decode time.
 
@@ -118,23 +118,45 @@ The two flips are one history at position 1029, with widths 48 and 32, token 162
 
 With acceleration on, `qwen27b_target_test`, `qwen_dflash_gpu_test` and `qwen27b_wide_verification_test` failed their exact checks. The strict test selection passed 7/7. With thinking disabled, both modes scored 21/24 on a small short-answer set at C4 and C8. A separate SDK sampling check failed after a batch with a 4 GiB cache, then passed on an empty cache and with 8 GiB. The benchmark had the RAM cache disabled.
 
-### Inspect the affected history
+### Single-history reproduction
 
-The [probe](../../../../tools/qwen27b/dflash2_logits.cpp) takes eight lines of text. To exercise the same affected lane without distributing benchmark prompts, use the pre-change policy source as lane 5 (zero based). This reduced example repeats that public history in all lanes. The other seven histories differ from the recorded experiment. Treat the resulting counts as a new run.
+On December 14, 2026 I reproduced both flips with **one executor**, a fresh build of the measured revision and one public input. It is the release's `dflash_policy.hpp` with newlines replaced by spaces, the same history as lane 5 in the original check. This removes cross-request interactions from the example.
+
+The probe prefills 1,019 tokens, saves a snapshot, then restores that snapshot for widths 48 and 32. The 83 rows comprise one prompt, 80 verification and two rollback positions. [Per-row results](artifacts/gfx1151-dflash2/single-history.csv) include the two top-token IDs. The table uses the strict small-group reference unless indicated.
+
+| Test | Equal top token | Byte-identical logits | Top at position 1029, both widths |
+| --- | ---: | ---: | ---: |
+| Strict batched | 83/83 | 83/83 | 16236 |
+| Accelerated, minimum 9 rows | 81/83 | 0/83 | 50056 |
+| Accelerated vs matched prefill reference | 83/83 | 1/83 | 50056 |
+| Restore only the 1,024-token FP16 prefill threshold | 83/83 | 1/83 | 16236 |
+| Disable only the final projection padding | 81/83 | 0/83 | 50056 |
+| Raise the WMMA minimum to 64 rows | 81/83 | 0/83 | 50056 |
+
+At 1,019 tokens the prototype's 768-token threshold selects the large low-bit FP16 prefill path. The original threshold excludes it. Restoring the threshold removes these two top-token changes, while raising the verification minimum above both widths leaves them in place. This narrows the search to prefill for this input. Other logits still differ. This experiment gives no throughput result for the altered thresholds.
+
+Stop the serving process before running the probe. From this branch, use the two build worktrees above. The probe links against the prototype's release objects.
 
 ```bash
 build="../$prototype/build/release"
 python3 tools/qwen27b/build_dflash2_logits.py "$build"
 tmp=$(mktemp -d)
-for lane in {1..8}; do
-  git show "$base:src/models/qwen/dflash_policy.hpp" | tr '\n' ' '
-  printf '\n'
-done > "$tmp/histories"
+(git show "$base:src/models/qwen/dflash_policy.hpp" | tr '\n' ' '; printf '\n') > "$tmp/history"
 model="$MODEL_DIR/Qwen3.8-27B-UD-Q4_K_XL.gguf"
 export GUFO_VERIFY_WMMA_MIN=9 GUFO_DRAFT_CAP=7
-GUFO_VERIFY_WMMA=0 "$build/dflash2_logits" "$model" "$tmp/ref" ref "$tmp/histories"
-GUFO_VERIFY_WMMA=1 "$build/dflash2_logits" "$model" "$tmp/ref" compare "$tmp/histories" > "$tmp/compare.csv"
-awk -F, 'NR==1 || ($2==5 && $4==1029 && $7!=$8)' "$tmp/compare.csv"
+probe="$build/dflash2_logits"
+GUFO_VERIFY_WMMA=0 "$probe" "$model" "$tmp/ref" ref "$tmp/history" --single
+GUFO_VERIFY_WMMA=0 "$probe" "$model" "$tmp/ref" compare "$tmp/history" --single > "$tmp/strict.csv"
+GUFO_VERIFY_WMMA=1 "$probe" "$model" "$tmp/ref" compare "$tmp/history" --single > "$tmp/fast.csv"
+GUFO_VERIFY_WMMA=1 "$probe" "$model" "$tmp/matched" ref "$tmp/history" --single
+GUFO_VERIFY_WMMA=1 "$probe" "$model" "$tmp/matched" compare "$tmp/history" --single > "$tmp/matched.csv"
+GUFO_VERIFY_WMMA=1 GUFO_VERIFY_WMMA_MIN=64 "$probe" "$model" "$tmp/ref" compare "$tmp/history" --single > "$tmp/min64.csv"
+awk -F, 'NR==1 || ($4==1029 && $7!=$8)' "$tmp/fast.csv"
 ```
 
-Stop the serving process before running the probe. Allow space for the local reference file. Keep strict checks intact when evaluating smaller changes against current main.
+For the two source controls, change one expression at a time in a clean copy of [prefill_chunk.cpp](../../../../src/models/qwen/hip/prefill_chunk.cpp). Rebuild the Qwen library with the same release settings, relink the probe and rerun the `fast.csv` command against the original strict reference. I recompiled this translation unit separately for each control and linked its object ahead of the archives.
+
+- For `threshold1024`, replace `VerifyWmma27Active(64) ? 768 : 1024` with `1024` in `UseQwen27bFp16Prefill`.
+- For `no-padding`, keep the 768-token threshold and replace `aligned - batch_size <= 32` with `aligned == batch_size` in the padding condition.
+
+Omit `--single` and supply eight input lines to run the original mixed-width protocol on your own inputs. Only the single-history input is reproduced above.
