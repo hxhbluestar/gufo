@@ -588,6 +588,18 @@ void TestBf16RecurrentMemoryAndSnapshot() {
   constexpr std::uint32_t small_context = 32;
   gufo::hip::QwenGpuArena fp32_arena(small, small_context, fp32_policy);
   gufo::hip::QwenGpuArena bf16_arena(small, small_context, bf16_policy);
+  // This synthetic snapshot bypasses the prompt writer. Back and initialize
+  // its K/V pages before claiming that the first seven positions are valid.
+  for (auto* arena : {&fp32_arena, &bf16_arena}) {
+    arena->EnsureKvRows(small_context);
+    const auto elements = 2 * arena->GetAttentionKvPlaneElements();
+    if (arena->d_attention_kv_f16)
+      HIP_CHECK(hipMemsetAsync(arena->d_attention_kv_f16, 0,
+                               elements * sizeof(std::uint16_t), arena->stream));
+    else
+      HIP_CHECK(hipMemsetAsync(arena->d_kv_cache, 0, elements * sizeof(float),
+                               arena->stream));
+  }
   auto fp32_snapshot = fp32_arena.SaveSnapshot(7);
   auto bf16_snapshot = bf16_arena.SaveSnapshot(7);
   if (bf16_snapshot->RecurrentStateStorage() !=

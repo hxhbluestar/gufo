@@ -40,7 +40,8 @@ add_library(gufo_qwen_kernels STATIC
   ssm_row_split.hip
   swiglu.hip
   unpack.hip
-  verify_gemm_27b.hip)
+  verify_gemm_27b.hip
+  verify_panel_27b.hip)
 
 target_include_directories(gufo_qwen_kernels PUBLIC ${PROJECT_SOURCE_DIR})
 # gufo_core supplied these device headers privately, so they are repeated here
@@ -76,6 +77,7 @@ set_source_files_properties(
 # 128x128 tiles then spill. Disable SLP for the two units on all compilers.
 set_property(
   SOURCE
+    ${CMAKE_CURRENT_SOURCE_DIR}/verify_panel_27b.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/prefill_quant_gemm.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/prefill_quant_wave64.hip
   TARGET_DIRECTORY gufo_qwen_kernels

@@ -1,6 +1,7 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <gufo/ext/experimental/heap_placement.hpp>
 #include <gufo/ext/experimental/state_memory.hpp>
@@ -16,6 +17,7 @@
 #include <vector>
 
 #include "src/families/qwen/kernels/ops/gemm.hpp"
+#include "src/families/qwen/kernels/verify_panel_27b.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 
 namespace gufo::hip {
@@ -310,12 +312,105 @@ QwenGpuModel::QwenGpuModel(
       weight_regions_(std::move(weight_regions)),
       vision_(std::move(vision)) {}
 
+// Keep one allocation per model. Original tensors remain available to the
+// strict, small-batch and prefill routes. The shard count continues to describe
+// the files rather than temporary representations of their tensors.
+bool QwenGpuModel::PrepareVerificationPanels(std::string* error_msg) {
+  const auto& config = weights_.config;
+  if (!UseCompactVerification(config) ||
+      weights_.output.type != core::GgmlType::kQ6_K)
+    return true;
+
+  struct Piece {
+    models::QwenTensorRef* tensor;
+    std::size_t width;
+    std::size_t offset;
+  };
+  std::size_t bytes = 0;
+  std::vector<Piece> pieces;
+  const auto add = [&](models::QwenTensorRef& tensor, std::size_t k) {
+    if (tensor.empty() || k == 0 || tensor.num_elements % k != 0)
+      return;
+    const auto m = tensor.num_elements / k;
+    const auto size = VerificationPanelBytes(tensor.type, m, k);
+    if (!size || size > std::numeric_limits<std::size_t>::max() - bytes)
+      return;
+    pieces.push_back({&tensor, k, bytes});
+    bytes += size;
+  };
+  const auto h = config.hidden_size;
+  add(weights_.output, h);
+  for (auto& layer : weights_.layers) {
+    if (layer.is_full_attention) {
+      add(layer.attn_q, h);
+      add(layer.attn_k, h);
+      add(layer.attn_v, h);
+      add(layer.attn_output, config.AttentionSize());
+    } else {
+      add(layer.attn_qkv, h);
+      add(layer.attn_gate, h);
+      add(layer.ssm_out, config.ssm_inner_size);
+    }
+    add(layer.ffn_gate, h);
+    add(layer.ffn_up, h);
+    add(layer.ffn_down, config.intermediate_size);
+  }
+  if (!bytes)
+    return true;
+  // Allocate only with room for the serving arenas, the draft and the
+  // runtime command reserve. The measured eight 4096-position sessions plus
+  // the draft use about 22 GiB in addition to the target and these panels.
+  constexpr std::size_t kSessionAllowance = 32ULL << 30;
+  std::size_t available = 0;
+  std::size_t total = 0;
+  void* storage = nullptr;
+  if (mem::MemGetInfo(&available, &total) != hipSuccess ||
+      available < kSessionAllowance ||
+      !HeapFitsAboveReserve(available - kSessionAllowance, bytes) ||
+      hipMalloc(&storage, bytes) != hipSuccess) {
+    (void)hipGetLastError();
+    std::fprintf(stderr, "event=qwen_verify_panels mode=fallback bytes=0\n");
+    return true;
+  }
+  verification_storage_ = storage;
+  verification_bytes_ = bytes;
+  auto* const base = static_cast<std::uint8_t*>(verification_storage_);
+  // Do not publish a partially packed model on a HIP error.
+  for (const auto& p : pieces) {
+    const auto& weight = *p.tensor;
+    PackVerificationPanel(weight.type, weight.data, base + p.offset,
+                          weight.num_elements / p.width, p.width, nullptr);
+  }
+  auto status = hipGetLastError();
+  if (status == hipSuccess)
+    status = hipStreamSynchronize(nullptr);
+  if (status != hipSuccess) {
+    if (error_msg)
+      *error_msg = std::string("Qwen verification panel load failed: ") +
+                   hipGetErrorString(status);
+    return false;
+  }
+  for (const auto& p : pieces) {
+    p.tensor->verification_panel = base + p.offset;
+    p.tensor->verification_width = p.width;
+  }
+  std::fprintf(stderr,
+               "event=qwen_verify_panels mode=fp16 bytes=%zu tensors=%zu\n",
+               bytes, pieces.size());
+  return true;
+}
+
 QwenGpuModel::~QwenGpuModel() {
+  if (verification_storage_ != nullptr)
+    (void)hipFree(verification_storage_);
   ReleaseWeightRegions(weight_regions_);
 }
 
 std::size_t QwenGpuModel::GetResidentBytes() const noexcept {
   std::size_t total = vision_ ? vision_->ResidentBytes() : 0;
+  if (verification_bytes_ > std::numeric_limits<std::size_t>::max() - total)
+    return std::numeric_limits<std::size_t>::max();
+  total += verification_bytes_;
   for (const auto& region : weight_regions_) {
     if (region.size > std::numeric_limits<std::size_t>::max() - total) {
       return std::numeric_limits<std::size_t>::max();
@@ -382,9 +477,12 @@ std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
 
   std::shared_ptr<const tokenization::QwenTokenizer> shared_tokenizer(
       std::move(tokenizer));
-  return std::make_shared<const QwenGpuModel>(
+  auto model = std::make_shared<QwenGpuModel>(
       std::move(reader), std::move(*weights_opt), std::move(shared_tokenizer),
       std::move(weight_regions), std::move(vision));
+  if (!model->PrepareVerificationPanels(error_msg))
+    return nullptr;
+  return model;
 }
 
 std::unique_ptr<QwenGpuExecutor> QwenGpuExecutor::Create(

@@ -34,6 +34,7 @@
 #include "src/families/qwen/config/qwen_config.hpp"
 #include "src/families/qwen/hip_common/attention_policy.hpp"
 #include "src/families/qwen/hip_common/execution_policy.hpp"
+#include "src/families/qwen/kernels/verify_gemm_27b.hpp"
 #include "src/models/qwen/continuation_adapter.hpp"
 #include "src/models/qwen/continuation_identity.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
@@ -731,8 +732,8 @@ public:
   }
   [[nodiscard]] std::unique_ptr<TextRunnerState> BindComponentState(
       cache::Adapter& adapter, cache::Slot& slot) const override {
-    // The verifier admits a wide lookup copy; the draft keeps neural blocks
-    // and batched copies at --draft-tokens (QwenDFlashGpuDraftConfig).
+    // The verifier admits wide prompt copies. The draft limits neural
+    // blocks separately and shares the row budget across greedy peers.
     auto verifier_options = speculative_options_;
     if (dflash_model_ != nullptr &&
         copy_rows_ > verifier_options.max_draft_tokens + 1) {
@@ -813,9 +814,16 @@ public:
         .scheduling =
             TextSchedulingProfile{
                 .pass_tokens = std::min<std::size_t>(
-                    max_context_, hip::QwenGpuArena::kMaxPromptBatch),
+                    max_context_,
+                    hip::QwenGpuArena::PromptBatchLimit(model_->GetConfig())),
                 .max_layer_groups = kMaxPrefillLayerGroups,
                 .max_yield_decode_width = MaximumDecodeBatchWidth(),
+                .prefill_unit_tokens =
+                    hip::UseCompactVerification(model_->GetConfig()) &&
+                            speculative_enabled
+                        ? hip::QwenGpuArena::PromptBatchLimit(
+                              model_->GetConfig())
+                        : kPrefillUnitTokens,
             },
     };
   }
@@ -1621,6 +1629,7 @@ std::shared_ptr<ext::TextModelRunner> CreateQwenTextRunner(
         options.speculative.max_draft_tokens;
     speculative_options.use_batched_verification = true;
     speculative_options.retain_frontier_logits = true;
+    speculative_options.verify_whole_greedy_batch = hip::VerifyWmma27Active(64);
     speculative_options.enable_adaptive_draft_length = false;
   }
   auto dflash_policy =

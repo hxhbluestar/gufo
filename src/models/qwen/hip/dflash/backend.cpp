@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/families/qwen/kernels/verify_gemm_27b.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 
 namespace gufo::hip {
@@ -323,8 +324,8 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeForRequest(
 
 std::vector<speculative::DraftProposal> QwenDFlashGpuDraftBackend::ProposeEach(
     std::span<const speculative::DraftProposalRequest> requests) {
-  // A verification batch keeps at most eight rows per session, so these
-  // proposals never use the wide copy width.
+  // Independently planned proposals have no shared row budget and stay
+  // within eight rows per session.
   std::vector<speculative::DraftProposal> proposals;
   proposals.reserve(requests.size());
   for (std::size_t index = 0; index < requests.size(); ++index) {
@@ -431,14 +432,37 @@ std::vector<speculative::DraftProposal> QwenDFlashGpuDraftBackend::ProposeBatch(
                 std::span(budgets).first(requests.size()),
                 std::span(positions).first(requests.size()))
           : std::nullopt;
+  // Joint verification amortizes the weight read across greedy requests.
+  // Reserve an anchor for every possible peer, including target-only
+  // requests absent from this proposal sub-batch. Sampled and Q8 cohorts
+  // retain their independent and shared policies, respectively.
+  const bool planned =
+      greedy_batch_size > 1 && !shared_count && VerifyWmma27Active(64) &&
+      // Constrained requests use the original grammar-aware proposal path.
+      std::ranges::none_of(requests,
+                           [](const auto& request) {
+                             return request.sampler &&
+                                    request.sampler->HasConstraint();
+                           }) &&
+      std::ranges::all_of(
+          std::span(backends).first(requests.size()), [](const auto* peer) {
+            return peer->config_.max_context >= speculative::kGreedyRowLimit &&
+                   peer->config_.policy ==
+                       speculative::DFlashDraftPolicy::kAdaptive &&
+                   peer->executor_->GetModel().GetWeights().output.type ==
+                       core::GgmlType::kQ6_K;
+          });
   for (std::size_t index = 0; index < requests.size(); ++index) {
     const auto& request = requests[index];
     auto& backend = *backends[index];
     proposals[index].start_pos = request.position;
-    const auto count =
-        shared_count ? *shared_count
+    auto count = shared_count
+                     ? *shared_count
                      : backend.controller_.Choose(
                            budgets[index], request.position, greedy_batch_size);
+    if (planned)
+      count = std::min({budgets[index], backend.config_.max_draft_tokens,
+                        std::max(count, 7U)});
     if (count == 0) {
       if (auto grammar = backend.TryGrammarDraft(
               request.position,
@@ -448,9 +472,18 @@ std::vector<speculative::DraftProposal> QwenDFlashGpuDraftBackend::ProposeBatch(
       }
       continue;
     }
+    auto copy_limit = backend.config_.max_draft_tokens;
+    if (planned && backend.config_.max_copy_rows > backend.OrdinaryRows())
+      copy_limit = std::min({std::max(16U, backend.copy_rows_),
+                             greedy_batch_size >= 5 ? 24U : 16U,
+                             backend.config_.max_copy_rows}) -
+                   1U;
     if (auto copied = backend.TryLookup(
             request.tokens, request.position, budgets[index],
-            request.temperature > 0.0F, backend.config_.max_draft_tokens)) {
+            request.temperature > 0.0F, copy_limit, planned)) {
+      backend.lookup_wide_ =
+          planned && greedy_batch_size >= 5 &&
+          backend.config_.max_copy_rows > backend.OrdinaryRows();
       proposals[index] = std::move(*copied);
       continue;
     }
@@ -465,13 +498,19 @@ std::vector<speculative::DraftProposal> QwenDFlashGpuDraftBackend::ProposeBatch(
     // and jointly planned greedy batches; a greedy request beside sampled
     // peers keeps the full head. The table then decides from the request's
     // own history, so a sampled request drafts the same way in any batch.
-    const bool draft_subset =
+    bool draft_subset =
         backend.UseDraftSubset(request.tokens, request.position,
                                speculative::DraftSubsetAllowed(
                                    request.temperature > 0.0F,
                                    static_cast<std::uint32_t>(requests.size()),
                                    static_cast<std::uint32_t>(requests.size()),
-                                   shared_count.has_value()));
+                                   planned || shared_count.has_value()));
+    // A planned greedy batch can share the short head even on a
+    // recent miss. Its table already holds the committed rare tokens.
+    // Only the draft head is pruned. The target scores its entire vocabulary.
+    if (planned && backend.executor_->GetModel().DraftPrefixRows() != 0 &&
+        request.tokens.size() == std::size_t{request.position} + 1)
+      draft_subset = true;
     blocks.push_back({backend.executor_.get(),
                       request.tokens.back(),
                       request.position,
@@ -482,21 +521,70 @@ std::vector<speculative::DraftProposal> QwenDFlashGpuDraftBackend::ProposeBatch(
                       request.sampler,
                       draft_subset});
   }
-  if (blocks.empty())
-    return proposals;
-  auto generated = QwenDFlashGpuExecutor::ForwardBlockBatch(blocks);
-  for (std::size_t block = 0; block < generated.size(); ++block) {
-    const auto index = indices[block];
-    auto& backend = *backends[index];
-    if (requests[index].temperature <= 0.0F) {
-      backend.FitGreedyGrammarDraft(
-          generated[block],
-          std::min(budgets[index], backend.config_.max_draft_tokens),
-          requests[index].sampler);
+  // The selector ranks a greedy token without changing the distribution
+  // used by verification. A single neural request uses its ordinary block,
+  // so the planner keeps the default confidence in that case.
+  using Block = speculative::GreedyBlock;
+  constexpr auto kPeers = speculative::kGreedyBatchLimit;
+  static_assert(kPeers == std::tuple_size_v<decltype(backends)>);
+  static_assert(speculative::kGreedyRowLimit ==
+                QwenGpuExecutor::kMaxCombinedVerificationRows);
+  std::array<Block, kPeers> candidates;
+  if (!blocks.empty()) {
+    if (planned && greedy_batch_size >= 5) {
+      std::array<speculative::NeuralBudget, kPeers> jobs{};
+      for (std::size_t i = 0; i < blocks.size(); ++i) {
+        jobs[i] = {blocks[i].draft_count,
+                   backends[indices[i]]->controller_.State()};
+      }
+      const auto chosen =
+          speculative::ChooseNeuralWidths(std::span(jobs).first(blocks.size()));
+      for (std::size_t i = 0; i < blocks.size(); ++i)
+        blocks[i].draft_count = chosen[i];
     }
-    backend.proposed_tokens_ = generated[block].tokens;
-    backend.proposal_active_ = !backend.proposed_tokens_.empty();
-    proposals[index] = std::move(generated[block]);
+    std::array<float, kPeers * Block::kLimit> confidence;
+    const bool rank = planned && blocks.size() > 1;
+    if (rank)
+      confidence.fill(.70F);
+    auto generated = QwenDFlashGpuExecutor::ForwardBlockBatch(
+        blocks, rank ? std::span<float>(confidence) : std::span<float>{});
+    std::size_t start = 0;
+    for (std::size_t block = 0; block < generated.size(); ++block) {
+      const auto index = indices[block];
+      auto& backend = *backends[index];
+      auto& p = proposals[index];
+      p = std::move(generated[block]);
+      if (rank) {
+        if (p.tokens.size() > Block::kLimit)
+          throw std::logic_error("DFlash2 selector exceeded its block size");
+        std::copy_n(confidence.data() + start, p.tokens.size(),
+                    candidates[index].confidence.begin());
+        start += p.tokens.size();
+      }
+      if (!planned && requests[index].temperature <= 0.0F) {
+        backend.FitGreedyGrammarDraft(
+            p, std::min(budgets[index], backend.config_.max_draft_tokens),
+            requests[index].sampler);
+      }
+      backend.proposal_active_ = !p.tokens.empty();
+      if (!planned)
+        backend.proposed_tokens_ = p.tokens;
+    }
+  }
+  if (planned) {
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+      candidates[i].count =
+          static_cast<std::uint32_t>(proposals[i].tokens.size());
+      candidates[i].lookup = proposals[i].from_lookup;
+    }
+    const auto widths = speculative::ChooseVerificationPrefixes(
+        std::span(candidates).first(requests.size()));
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+      auto& p = proposals[i];
+      p.tokens.resize(widths[i]);
+      if (!p.tokens.empty())
+        backends[i]->proposed_tokens_ = p.tokens;
+    }
   }
   return proposals;
 }
@@ -537,7 +625,7 @@ bool QwenDFlashGpuDraftBackend::UseDraftSubset(
 
 std::optional<speculative::DraftProposal> QwenDFlashGpuDraftBackend::TryLookup(
     std::span<const tokenization::TokenId> tokens, std::uint32_t position,
-    std::uint32_t limit, bool sampled, std::uint32_t copy_limit) {
+    std::uint32_t limit, bool sampled, std::uint32_t copy_limit, bool planned) {
   lookup_proposal_ = false;
   lookup_wide_ = false;
   // Some native callers supply only the anchor, not an indexed history.
@@ -552,8 +640,9 @@ std::optional<speculative::DraftProposal> QwenDFlashGpuDraftBackend::TryLookup(
   const bool weak_neural =
       controller_.State() <
       std::min(3.0F, static_cast<float>(config_.max_draft_tokens));
-  const auto minimum =
-      !sampled && weak_neural ? Lookup::kMinMatch : Lookup::kSampledMinMatch;
+  const auto minimum = planned                   ? std::size_t{6}
+                       : !sampled && weak_neural ? Lookup::kMinMatch
+                                                 : Lookup::kSampledMinMatch;
   const auto state = lookup_.Save();
   if (state.resume == Lookup::kNoState &&
       tokens.size() - state.request_start < minimum)

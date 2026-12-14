@@ -1,3 +1,6 @@
+#include <cstdlib>
+
+#include "src/families/qwen/kernels/ops/gemm.hpp"
 #include "src/families/qwen/kernels/small_batch_gemm.hpp"
 #include "src/families/qwen/kernels/verify_gemm_27b.hpp"
 
@@ -822,9 +825,61 @@ bool LaunchIQ4XS(const void* w, const float* x, float* y, std::size_t batch,
 
 }  // namespace
 
+namespace {
+
+// Runtime opt-in for the W8A8 WMMA verify path. Off by default so production
+// keeps the bit-exact FP32 route until the environment explicitly selects it.
+[[nodiscard]] bool VerifyWmmaEnabled() noexcept {
+  static const bool enabled = [] {
+    const char* value = std::getenv("GUFO_VERIFY_WMMA");
+    return value != nullptr && *value != '\0' && *value != '0';
+  }();
+  return enabled;
+}
+
+// WMMA wins only on wide verification rows (the exact kernel re-reads the
+// weight matrix per 16-row group there). Narrow rows stay on the exact path.
+[[nodiscard]] std::size_t VerifyWmmaMinBatch() noexcept {
+  static const std::size_t minimum = [] {
+    const char* value = std::getenv("GUFO_VERIFY_WMMA_MIN");
+    if (value == nullptr || *value == '\0') {
+      return std::size_t{32};
+    }
+    const long parsed = std::strtol(value, nullptr, 10);
+    return parsed < 0 ? std::size_t{0} : static_cast<std::size_t>(parsed);
+  }();
+  return minimum;
+}
+
+[[nodiscard]] bool TryLaunchVerifyWmma(GgmlType type, const void* w,
+                                       const float* x, float* y,
+                                       std::size_t batch, std::size_t m,
+                                       std::size_t k, hipStream_t stream,
+                                       void* scratch) {
+  if (!scratch || !VerifyWmma27Active(batch) || m == 0 || k == 0 ||
+      (k % 32) != 0) {
+    return false;
+  }
+  if (type != GgmlType::kQ8_0 && !detail::IsNativeWmmaQuant(type)) {
+    return false;
+  }
+  LaunchQuantizeActivationQ8_1FromFp32(x, scratch, batch, k, stream);
+  LaunchBatchedQuantGEMMPreQuantized(type, w, scratch, y, batch, m, k, stream);
+  return true;
+}
+
+}  // namespace
+
+bool VerifyWmma27Active(std::size_t rows) noexcept {
+  return VerifyWmmaEnabled() && rows >= VerifyWmmaMinBatch();
+}
+
 bool TryLaunchVerifyGemm27(GgmlType type, const void* w, const float* x,
                            float* y, std::size_t batch, std::size_t m,
-                           std::size_t k, hipStream_t stream) {
+                           std::size_t k, hipStream_t stream,
+                           void* q8_scratch) {
+  if (TryLaunchVerifyWmma(type, w, x, y, batch, m, k, stream, q8_scratch))
+    return true;
   if (batch < 2 || batch > 8)
     return false;
   switch (type) {

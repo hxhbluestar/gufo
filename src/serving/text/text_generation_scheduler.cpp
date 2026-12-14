@@ -432,7 +432,8 @@ sched::Policy SchedulingPolicy(const std::shared_ptr<TextRunnerPool>& pool,
   return sched::Policy(
       {.profile = descriptor.scheduling,
        .incremental_prefill = descriptor.capabilities.incremental_prefill,
-       .unit_tokens = scheduler_policy.prefill_unit_tokens});
+       .unit_tokens = scheduler_policy.prefill_unit_tokens.value_or(
+           descriptor.scheduling.prefill_unit_tokens)});
 }
 
 }  // namespace

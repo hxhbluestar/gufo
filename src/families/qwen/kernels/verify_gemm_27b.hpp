@@ -9,16 +9,17 @@
 
 namespace gufo::hip {
 
-/// Qwen3.8-27B verification and DFlash2 draft projections at 2..8 rows:
-/// launch geometries measured faster on gfx1151 for the UD-Q4_K_XL target and
-/// the Q4_K_M DFlash2 draft shapes (tools/qwen27b/verify_sweep). Every
-/// geometry is the production exact small-batch kernel with another block
-/// shape; outputs are bit-identical to LaunchBatchedQuantGEMMFp32. Returns
-/// false when no tuned geometry applies.
+/// The explicit W8A8 mode applies only at or above its row threshold.
+[[nodiscard]] bool VerifyWmma27Active(std::size_t rows) noexcept;
+
+/// Exact 2..8-row tuning is always available. In opt-in W8A8 mode
+/// the caller supplies QuantizedActivationBytes(batch,k) bytes belonging
+/// to its stream. No allocation or cross-stream sharing during capture.
 [[nodiscard]] bool TryLaunchVerifyGemm27(core::GgmlType type, const void* w,
                                          const float* x, float* y,
                                          std::size_t batch, std::size_t m,
-                                         std::size_t k, hipStream_t stream);
+                                         std::size_t k, hipStream_t stream,
+                                         void* q8_scratch = nullptr);
 
 }  // namespace gufo::hip
 

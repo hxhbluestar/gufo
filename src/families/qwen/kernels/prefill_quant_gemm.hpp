@@ -138,8 +138,9 @@ __device__ __forceinline__ WmmaQuantAccumulator<WaveSize> WmmaQuant(
 // order a caller's other W8A8 kernels pin, so its rows do not depend on which
 // kernel a pass width selects. Other instantiations keep fast-math's order.
 template<int BM, int BN, int BK, int WM, int WN, core::GgmlType WType,
-         int WaveSize = 32, bool kPinnedOrder = false>
-__launch_bounds__(WM * WN * WaveSize, 1) __global__
+         int WaveSize = 32, bool kPinnedOrder = false, bool Aligned = false,
+         bool ExpandStage = false>
+__launch_bounds__(WM* WN* WaveSize, 1) __global__
     void WKQuantA8BlockedWmmaGEMMKernel(const void* __restrict__ w,
                                         const void* __restrict__ x_blocks,
                                         float* __restrict__ y,
@@ -151,8 +152,12 @@ __launch_bounds__(WM * WN * WaveSize, 1) __global__
       WType == core::GgmlType::kQ4_K || WType == core::GgmlType::kQ5_K;
 
   static_assert(WaveSize == 32 || WaveSize == 64);
-  static_assert((WaveSize == 32 && WM * WN == 8) ||
-                (WaveSize == 64 && WM * WN == 4));
+  // A small verification panel has one token tile group and reads a
+  // whole number of row and K tiles. Its final token tile is padded by
+  // the quantizer. In this specialization fewer waves can share a block
+  // without leaving part of a load or part of an output tile uncovered.
+  static_assert(Aligned || WM * WN * WaveSize == 256);
+  static_assert(!Aligned || BM * BK % (WM * WN * WaveSize) == 0);
   static_assert(BM % (16 * WM) == 0 && BN % (16 * WN) == 0);
   constexpr int kThreads = WM * WN * WaveSize;
   constexpr int kWaves = WM * WN;
@@ -209,7 +214,7 @@ __launch_bounds__(WM * WN * WaveSize, 1) __global__
 
   unsigned row_tile = blockIdx.y;
   unsigned token_tile = blockIdx.x;
-  if constexpr (kAffineWave64) {
+  if constexpr (kAffineWave64 && !Aligned) {
     // Reuse each activation panel across up to eight neighboring row tiles.
     // The final group may contain fewer rows; every output tile still has
     // exactly one owner.
@@ -262,10 +267,10 @@ __launch_bounds__(WM * WN * WaveSize, 1) __global__
     const bool unit_live = !kPartialFetch || idx < kFetchUnits;
     const int idx_clamped = unit_live ? idx : 0;
     const int r = static_cast<int>(r_block) + (idx_clamped / BK);
-    const int r_clamped = (r < m_i) ? r : (m_i - 1);
+    const int r_clamped = (Aligned || r < m_i) ? r : (m_i - 1);
     w_row[p] = static_cast<const std::uint8_t*>(w) +
                (static_cast<std::size_t>(r_clamped) * row_bytes);
-    row_live[p] = (r < m_i && unit_live) ? 1.0F : 0.0F;
+    row_live[p] = (Aligned || (r < m_i && unit_live)) ? 1.0F : 0.0F;
   }
 
   const std::size_t num_act_tiles =
@@ -279,7 +284,8 @@ __launch_bounds__(WM * WN * WaveSize, 1) __global__
   for (int t = 0; t < kStageTiles; ++t) {
     b_tile[t] = stage_wave + (t * kStageWaves);
     const std::size_t wanted = tt_block + static_cast<std::size_t>(b_tile[t]);
-    const bool live = (b_tile[t] < kTokTiles) && (wanted < num_act_tiles);
+    const bool live =
+        (b_tile[t] < kTokTiles) && (Aligned || wanted < num_act_tiles);
     act_tile[t] = live ? wanted : 0;
     tile_scale[t] = live ? 1.0F : 0.0F;
     b_live[t] = b_tile[t] < kTokTiles;
@@ -294,8 +300,8 @@ __launch_bounds__(WM * WN * WaveSize, 1) __global__
       const int idx = (p * kThreads) + tid;
       const int idx_clamped = (!kPartialFetch || idx < kFetchUnits) ? idx : 0;
       const int kb = kb0 + (idx_clamped % BK);
-      const int kb_clamped = (kb < num_kb) ? kb : (num_kb - 1);
-      const float live = (kb < num_kb) ? row_live[p] : 0.0F;
+      const int kb_clamped = (Aligned || kb < num_kb) ? kb : (num_kb - 1);
+      const float live = (Aligned || kb < num_kb) ? row_live[p] : 0.0F;
       QuantSub16 lo;
       QuantSub16 hi;
       DecodeQuantSub16<WaveSize == 64>(
@@ -318,15 +324,15 @@ __launch_bounds__(WM * WN * WaveSize, 1) __global__
 #pragma unroll
       for (int i = 0; i < BK; ++i) {
         const int kb = kb0 + i;
-        const int kb_clamped = (kb < num_kb) ? kb : (num_kb - 1);
+        const int kb_clamped = (Aligned || kb < num_kb) ? kb : (num_kb - 1);
         const auto* tile = b_base[t] + (static_cast<std::size_t>(kb_clamped) *
                                         kQ8ActTileBytes);
         r_b[t][i] = reinterpret_cast<const int32x4_t*>(tile)[stage_lane];
-        r_dx[t][i] = ((kb < num_kb) ? tile_scale[t] : 0.0F) *
+        r_dx[t][i] = ((Aligned || kb < num_kb) ? tile_scale[t] : 0.0F) *
                      reinterpret_cast<const float*>(
                          tile + kQ8ActScaleOffset)[lane_id & 15];
         if constexpr (HasOffset) {
-          r_sx[t][i] = ((kb < num_kb) ? tile_scale[t] : 0.0F) *
+          r_sx[t][i] = ((Aligned || kb < num_kb) ? tile_scale[t] : 0.0F) *
                        activation_sums[(((act_tile[t] * num_blocks) +
                                          static_cast<std::size_t>(kb_clamped)) *
                                         kQ8ActTileTokens) +
@@ -390,7 +396,7 @@ __launch_bounds__(WM * WN * WaveSize, 1) __global__
 
     // Unroll the K blocks of a stage only if there are two. A fully unrolled
     // BK=4 stage spills with clang 23 (see W8A8BlockedWmmaGEMMKernel).
-#pragma unroll(BK <= 2 ? BK : 1)
+#pragma unroll((ExpandStage || BK <= 2) ? BK : 1)
     for (int kb = 0; kb < BK; ++kb) {
       int32x4_t a0[kWaveRowTiles];
       int32x4_t a1[kWaveRowTiles];

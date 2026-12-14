@@ -45,6 +45,8 @@ public:
 };
 
 class HipblasLtGemm;
+[[nodiscard]] bool UseCompactVerification(
+    const core::ModelConfig& config) noexcept;
 class QwenGpuExecutor;
 
 struct QwenGpuBatchItem {
@@ -131,6 +133,9 @@ public:
   [[nodiscard]] const DeviceLoraModel& LoraModel() const noexcept {
     return lora_model_;
   }
+  [[nodiscard]] bool HasVerificationPanels() const noexcept {
+    return verification_storage_ != nullptr;
+  }
 
 private:
   // Keep the mapped GGUF storage alive until every registered region is
@@ -138,7 +143,10 @@ private:
   std::shared_ptr<const core::GgufReader> reader_;
   models::QwenModelWeights weights_;
   std::shared_ptr<const tokenization::QwenTokenizer> tokenizer_;
+  [[nodiscard]] bool PrepareVerificationPanels(std::string* error_msg);
   std::vector<QwenGpuWeightRegion> weight_regions_;
+  void* verification_storage_{nullptr};
+  std::size_t verification_bytes_{0};
   std::shared_ptr<models::qwen::vision::Encoder> vision_;
   DeviceLoraModel lora_model_;
 };
@@ -272,6 +280,8 @@ class QwenGpuArena {
 public:
   /// Rows of one prompt pass, or the context when it is shorter.
   static constexpr std::uint32_t kMaxPromptBatch = 4096;
+  [[nodiscard]] static std::uint32_t PromptBatchLimit(
+      const core::ModelConfig& config) noexcept;
   /// K/V rows backed past the frontier: tile-rounded attention reads and
   /// the next steps' writes.
   static constexpr std::size_t kKvTileRows = 2048;
@@ -548,6 +558,9 @@ public:
   /// runs attention in eight-row segments, so each row has the arithmetic of
   /// consecutive ordinary verifications; the replay ring grows to hold it.
   static constexpr std::size_t kMaxWideVerificationRows = 64;
+  /// Maximum aggregate row count. Each session keeps the individual limit
+  /// above, and the coordinator must have sufficient activation scratch.
+  static constexpr std::size_t kMaxCombinedVerificationRows = 80;
 
   /// Verifies a chunk of speculative draft candidate tokens in a single
   /// parallel prefill forward pass on the GPU.

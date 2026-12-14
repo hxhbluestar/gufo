@@ -311,6 +311,155 @@ private:
   std::uint32_t last_full_width_{0};
 };
 
+// Confidence is separate from the proposal distribution. A greedy proposal
+// is still a point mass. Only its verification prefix is shortened.
+struct GreedyBlock {
+  static constexpr std::uint32_t kLimit =
+      DFlashLengthController::kMaxDraftTokens;
+  std::uint32_t count{0};
+  bool lookup{false};
+  std::array<float, kLimit> confidence{};
+
+  GreedyBlock() { confidence.fill(0.70F); }
+};
+
+// The cost of a verification increases in 16-row WMMA tiles. For each
+// possible tile count, fill the remaining rows in order of expected progress.
+// Marginal rewards decrease along each proposal, so this maximizes their sum
+// without reordering a prefix. Model timings measured on gfx1151 enter only
+// as fixed coefficients. Decisions never depend on wall time or other users'
+// tokens. Up to eight target-only or draft anchors may share a verification.
+inline constexpr std::size_t kGreedyBatchLimit = 8;
+inline constexpr std::size_t kGreedyRowLimit = 80;
+using GreedyWidths = std::array<std::uint32_t, kGreedyBatchLimit>;
+
+// A neural draft includes its anchor in the projection. In larger greedy
+// cohorts the small draft typically fits in one or two 16-row tiles. Give
+// every request up to two proposals first, then use its private acceptance
+// history to break ties between similar lengths.
+struct NeuralBudget {
+  std::uint32_t limit{0};
+  float history{0.0F};
+};
+
+[[nodiscard]] inline GreedyWidths ChooseNeuralWidths(
+    std::span<const NeuralBudget> jobs) {
+  if (jobs.size() > kGreedyBatchLimit)
+    throw std::invalid_argument("too many neural proposals");
+  const std::size_t capacity = jobs.size() <= 4 ? 16 : 32;
+  GreedyWidths widths{};
+  std::size_t used = jobs.size();
+  for (std::size_t i = 0; i < jobs.size(); ++i) {
+    if (jobs[i].limit > GreedyBlock::kLimit)
+      throw std::invalid_argument("invalid neural budget");
+    widths[i] = std::min(2U, jobs[i].limit);
+    used += widths[i];
+  }
+  while (used < capacity) {
+    std::size_t best = jobs.size();
+    float priority = 0.0F;
+    for (std::size_t i = 0; i < jobs.size(); ++i) {
+      if (widths[i] == jobs[i].limit)
+        continue;
+      const float mean = std::isfinite(jobs[i].history) ? jobs[i].history : 0.F;
+      const float score = .65F * mean - static_cast<float>(widths[i]);
+      if (best == jobs.size() || score > priority) {
+        priority = score;
+        best = i;
+      }
+    }
+    if (best == jobs.size())
+      break;
+    ++widths[best];
+    ++used;
+  }
+  return widths;
+}
+
+[[nodiscard]] inline GreedyWidths ChooseVerificationPrefixes(
+    std::span<const GreedyBlock> blocks) {
+  constexpr auto kMaxDrafts = kGreedyRowLimit - kGreedyBatchLimit;
+  // At lower concurrency the extra K16 tiles rarely repay their cost.
+  const std::size_t capacity = blocks.size() >= 5 ? kGreedyRowLimit : 64;
+  static_assert(GreedyBlock::kLimit * kGreedyBatchLimit <= kMaxDrafts);
+  if (blocks.empty() || blocks.size() > kGreedyBatchLimit)
+    throw std::invalid_argument("invalid greedy proposal count");
+  GreedyWidths widths{}, best{};
+  // Store a per-block scale and the probability of reaching its next
+  // candidate. A strongly matching copy tends to stay cheap to extend.
+  std::array<float, kGreedyBatchLimit> marginal{};
+  const bool large = blocks.size() >= 5;
+  const auto probability = [&](std::size_t i, std::size_t at) {
+    if (blocks[i].lookup)
+      return at == 0 ? .93F : .994F;
+    const float q = blocks[i].confidence[at];
+    const float confidence = std::isfinite(q) ? std::clamp(q, 0.F, 1.F) : .70F;
+    const float horizon = at == 0 ? 1.F : at < 3 ? .97F : at < 5 ? .91F : .85F;
+    if (large)
+      return std::clamp(.04F + .935F * confidence +
+                            (at == 0   ? .045F
+                             : at == 1 ? -.03F
+                             : at == 2 ? -.075F
+                                       : -.105F),
+                        .06F, .991F);
+    return std::clamp(.015F + .94F * (confidence * horizon), .12F, .987F);
+  };
+  std::size_t rows = blocks.size();
+  float progress = 0.F;
+  const auto extend = [&](std::size_t i) {
+    marginal[i] *= probability(i, widths[i]);
+    progress += marginal[i];
+    ++widths[i];
+    ++rows;
+  };
+  for (std::size_t i = 0; i < blocks.size(); ++i) {
+    const auto& block = blocks[i];
+    if (block.count > (block.lookup ? 63U : GreedyBlock::kLimit))
+      throw std::invalid_argument("invalid greedy proposal length");
+    marginal[i] = block.lookup ? (large ? .41F : .44F) : 1.F;
+    progress += marginal[i];
+    // Keep short proposals serviceable even at low confidence.
+    for (std::uint32_t j = 0; j < std::min(2U, block.count); ++j)
+      extend(i);
+  }
+  constexpr std::array kTileCost{0.F, 14.F, 31.F, 54.F, 79.F};
+  static_assert(kTileCost.size() * 16 == kGreedyRowLimit);
+  float best_rate = -1.F;
+  for (std::size_t tile = 1; tile <= capacity / 16; ++tile) {
+    const std::size_t limit =
+        std::min(16 * tile, capacity - kGreedyBatchLimit + blocks.size());
+    if (rows > limit)
+      continue;
+    while (rows < limit) {
+      float high = -1.F;
+      std::size_t index = blocks.size();
+      for (std::size_t i = 0; i < blocks.size(); ++i) {
+        if (widths[i] >= blocks[i].count)
+          continue;
+        const float reward = marginal[i] * probability(i, widths[i]);
+        if (reward > high) {
+          index = i;
+          high = reward;
+        }
+      }
+      if (index == blocks.size())
+        break;
+      extend(index);
+    }
+    const float cost =
+        132.F + static_cast<float>(blocks.size()) * 3.5F +
+        (kTileCost[(rows - 1) / 16] + .41F * static_cast<float>(rows)) * .92F;
+    const float rate = progress / cost;
+    if (rate > best_rate) {
+      best_rate = rate;
+      best = widths;
+    }
+    if (rows < limit)
+      break;
+  }
+  return best;
+}
+
 }  // namespace gufo::speculative
 
 #endif  // GUFO_MODELS_QWEN_DFLASH_POLICY_HPP_

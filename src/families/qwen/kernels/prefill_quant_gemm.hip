@@ -1489,6 +1489,48 @@ void LaunchKQuantWmmaGEMMTyped(const void* w, const void* q8_1_x, float* y,
     }
     return;
   }
+  // The wave64 translation unit handles the remaining aligned panels.
+  // A single panel reads each weight once. Select its K depth and wave
+  // count independently for short down projections and larger matrices.
+  if constexpr (WType == core::GgmlType::kQ4_K ||
+                WType == core::GgmlType::kQ5_K ||
+                WType == core::GgmlType::kQ6_K ||
+                WType == core::GgmlType::kIQ4_XS) {
+    if (batch <= 64 && m % 128 == 0 && k % 256 == 0) {
+      const auto panel =
+          [&]<int M, int N, int K, int R, int C, bool Expand = false>() {
+            const dim3 grid(1, static_cast<unsigned>(m / M));
+            WKQuantA8BlockedWmmaGEMMKernel<M, N, K, R, C, WType, 32, false,
+                                           true, Expand>
+                <<<grid, 32 * R * C, 0, stream>>>(w, q8_1_x, y, batch, m, k);
+          };
+      if constexpr (WType == core::GgmlType::kIQ4_XS) {
+        if (batch <= 16)
+          return panel.template operator()<32, 16, 4, 2, 1, true>();
+        if (batch <= 32)
+          return panel.template operator()<32, 32, 4, 2, 1>();
+        if (batch <= 48)
+          return panel.template operator()<64, 48, 4, 4, 1, true>();
+        return panel.template operator()<64, 64, 2, 4, 1>();
+      } else if constexpr (WType == core::GgmlType::kQ6_K) {
+        if (batch <= 16)
+          return panel.template operator()<128, 16, 4, 8, 1>();
+        if (batch <= 32)
+          return panel.template operator()<64, 32, 4, 4, 2>();
+        if (batch <= 48)
+          return panel.template operator()<128, 48, 2, 8, 1>();
+        return panel.template operator()<64, 64, 4, 4, 2>();
+      } else {
+        if (batch > 32 && batch <= 48)
+          return panel.template operator()<64, 48, 4, 4, 1, true>();
+        if (batch > 48) {
+          if (m <= 6144)
+            return panel.template operator()<64, 64, 4, 4, 2, true>();
+          return panel.template operator()<64, 64, 2, 4, 1>();
+        }
+      }
+    }
+  }
   if (batch >= 96) {
     constexpr int kBM = 128;
     constexpr int kBN = 128;

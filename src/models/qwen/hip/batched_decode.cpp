@@ -10,7 +10,9 @@
 
 #include "src/families/qwen/hip_common/attention_policy.hpp"
 #include "src/families/qwen/kernels/ops.hpp"
+#include "src/families/qwen/kernels/ops/prefill_fp16.hpp"
 #include "src/families/qwen/kernels/verify_gemm_27b.hpp"
+#include "src/families/qwen/kernels/verify_panel_27b.hpp"
 #include "src/models/qwen/hip/detail/decode_step.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 
@@ -29,9 +31,9 @@ constexpr std::size_t kMaxDecodeBatch = 8;
 void LaunchProjection(const models::QwenTensorRef& weight, const float* input,
                       float* output, std::size_t batch_size,
                       std::size_t output_size, std::size_t input_size,
-                      hipStream_t stream) {
+                      hipStream_t stream, void* quantized = nullptr) {
   if (TryLaunchVerifyGemm27(weight.type, weight.data, input, output, batch_size,
-                            output_size, input_size, stream))
+                            output_size, input_size, stream, quantized))
     return;
   if (SupportsExactSharedProjection(weight.type)) {
     LaunchBatchedQuantGEMMFp32(weight.type, weight.data, input, output,
@@ -516,11 +518,11 @@ QwenGpuExecutor::ForwardVerificationBatchImpl(
   const auto& config = weights_.config;
   const bool capture_prompt_hidden_ = coordinator.capture_prompt_hidden_;
   const auto policy = coordinator.policy_.Fingerprint();
-  constexpr std::size_t kMaxRows = kMaxDecodeBatch * kMaxDecodeBatch;
+  constexpr std::size_t kMaxRows = kMaxCombinedVerificationRows;
+  static_assert(kMaxRows <= kMaxPanelRows);
   static_assert(kMaxWideVerificationRows <= kMaxRows);
-  // One session may verify a wide chain; batched sessions keep eight rows.
-  const std::size_t max_tokens =
-      items.size() == 1 ? kMaxWideVerificationRows : kMaxDecodeBatch;
+  // Copies can span several attention segments within the shared row cap.
+  constexpr std::size_t max_tokens = kMaxWideVerificationRows;
   std::array<std::size_t, kMaxDecodeBatch> offsets{};
   std::size_t batch_size = 0;
   for (std::size_t index = 0; index < items.size(); ++index) {
@@ -554,7 +556,7 @@ QwenGpuExecutor::ForwardVerificationBatchImpl(
     offsets[index] = batch_size;
     batch_size += item.tokens.size();
   }
-  if (batch_size > arena_.GetMaxBatch()) {
+  if (batch_size > kMaxRows || batch_size > arena_.GetMaxBatch()) {
     throw std::length_error(
         "Qwen verification exceeds coordinator scratch capacity");
   }
@@ -653,6 +655,60 @@ QwenGpuExecutor::ForwardVerificationBatchImpl(
                            host_positions.data(),
                            batch_size * sizeof(std::uint32_t),
                            hipMemcpyHostToDevice, arena_.stream));
+  // The activation belongs to the coordinator and is consumed on its
+  // stream. Every consumer must use the same activation format.
+  // LoRA needs the FP32 activations consumed by the adapter.
+  const bool fuse = !Adapted && VerifyWmma27Active(batch_size) &&
+                    hidden_size == 5120 && intermediate_size == 17408 &&
+                    IsFusedRMSNormQuantizeQ8_1Supported(hidden_size);
+  const auto native = [](const models::QwenTensorRef& w) {
+    return w.type == core::GgmlType::kQ8_0 || detail::IsNativeWmmaQuant(w.type);
+  };
+  // All consumers on this stream share the activation produced for this
+  // projection. An ineligible model retains the tiled Q8_1 path.
+  const bool half = fuse && batch_size <= kMaxPanelRows &&
+                    coordinator.model_->HasVerificationPanels();
+  void* const activation = half ? static_cast<void*>(arena_.d_scratch_bf16)
+                                : arena_.d_scratch_q8_act;
+  const auto norm =
+      half ? LaunchBatchedRMSNormFp16 : LaunchBatchedFusedRMSNormQuantizeQ8_1;
+  const auto swiglu =
+      half ? LaunchVerificationSwiGlu : LaunchBatchedFusedSwiGLUQuantizeQ8_1;
+  const auto project_half = [&](const models::QwenTensorRef& weight,
+                                float* output, std::size_t m, std::size_t k) {
+    if (weight.verification_panel && weight.verification_width == k &&
+        weight.num_elements == m * k) {
+      LaunchVerificationPanel(weight.type, weight.verification_panel,
+                              activation, output, batch_size, m, k,
+                              arena_.stream);
+    } else {
+      // Small control matrices and uncommon formats use the native
+      // implementation with the same FP16 activation and accumulation.
+      LaunchBatchedQuantGEMMFp16(weight.type, weight.data, activation, output,
+                                 batch_size, m, k, arena_.stream);
+    }
+  };
+  const auto project_float = [&](const models::QwenTensorRef& weight,
+                                 const float* input, float* output,
+                                 std::size_t m, std::size_t k) {
+    if (half) {
+      LaunchFloatToFp16(input, activation, batch_size * k, arena_.stream);
+      project_half(weight, output, m, k);
+      return;
+    }
+    LaunchProjection(weight, input, output, batch_size, m, k, arena_.stream,
+                     arena_.d_scratch_q8_act);
+  };
+  const auto project_quantized = [&](const models::QwenTensorRef& weight,
+                                     float* output, std::size_t m,
+                                     std::size_t k) {
+    if (half) {
+      project_half(weight, output, m, k);
+      return;
+    }
+    LaunchBatchedQuantGEMMPreQuantized(weight.type, weight.data, activation,
+                                       output, batch_size, m, k, arena_.stream);
+  };
   EmitDecodeRouteTelemetry(weights_, coordinator.policy_);
   for (std::uint32_t layer_index = 0; layer_index < config.num_layers;
        ++layer_index) {
@@ -661,21 +717,34 @@ QwenGpuExecutor::ForwardVerificationBatchImpl(
         ResolveQwenLayerRoute(coordinator.policy_, QwenExecutionMode::kDecode,
                               layer.is_full_attention);
 
-    LaunchBatchedRMSNorm(scratch.decode.hidden.data(),
-                         static_cast<const float*>(layer.attn_norm.data),
-                         scratch.decode.normed.data(), nullptr, batch_size,
-                         hidden_size, 1e-6F, arena_.stream);
+    const bool shared =
+        fuse && (layer.is_full_attention
+                     ? native(layer.attn_q) && native(layer.attn_k) &&
+                           native(layer.attn_v)
+                     : native(layer.attn_qkv) && native(layer.attn_gate) &&
+                           native(layer.ssm_alpha) && native(layer.ssm_beta));
+    if (shared)
+      norm(scratch.decode.hidden.data(), nullptr,
+           static_cast<const float*>(layer.attn_norm.data), nullptr, activation,
+           batch_size, hidden_size, 1e-6F, arena_.stream);
+    else
+      LaunchBatchedRMSNorm(scratch.decode.hidden.data(),
+                           static_cast<const float*>(layer.attn_norm.data),
+                           scratch.decode.normed.data(), nullptr, batch_size,
+                           hidden_size, 1e-6F, arena_.stream);
+    const auto normalized = [&](const models::QwenTensorRef& weight,
+                                float* output, std::size_t m) {
+      if (shared)
+        project_quantized(weight, output, m, hidden_size);
+      else
+        LaunchProjection(weight, scratch.decode.normed.data(), output,
+                         batch_size, m, hidden_size, arena_.stream);
+    };
 
     if (layer.is_full_attention) {
-      LaunchProjection(layer.attn_q, scratch.decode.normed.data(),
-                       scratch.ssm.qkv.data(), batch_size, q_projection_size,
-                       hidden_size, arena_.stream);
-      LaunchProjection(layer.attn_k, scratch.decode.normed.data(),
-                       scratch.attention.k.data(), batch_size, kv_size,
-                       hidden_size, arena_.stream);
-      LaunchProjection(layer.attn_v, scratch.decode.normed.data(),
-                       scratch.attention.v.data(), batch_size, kv_size,
-                       hidden_size, arena_.stream);
+      normalized(layer.attn_q, scratch.ssm.qkv.data(), q_projection_size);
+      normalized(layer.attn_k, scratch.attention.k.data(), kv_size);
+      normalized(layer.attn_v, scratch.attention.v.data(), kv_size);
       LaunchBatchedUnpackQG(scratch.ssm.qkv.data(), scratch.attention.q.data(),
                             scratch.ssm.gate.data(), batch_size,
                             config.num_attention_heads, config.head_dim,
@@ -707,7 +776,7 @@ QwenGpuExecutor::ForwardVerificationBatchImpl(
 
       // Attention runs in segments of at most eight rows, each with the start
       // position (split-K count, online route) of an ordinary verification of
-      // those rows. Only a wide single-session chain has more than one.
+      // those rows. Each wide copy can have several such segments.
       for (std::size_t index = 0, item_row = 0; index < items.size();) {
         const auto& item = items[index];
         auto& state_arena = item.executor->arena_;
@@ -798,19 +867,22 @@ QwenGpuExecutor::ForwardVerificationBatchImpl(
           }
         }
       }
-      LaunchProjection(layer.attn_output, scratch.ssm.out.data(),
-                       scratch.attention.output.data(), batch_size, hidden_size,
-                       attention_size, arena_.stream);
+      project_float(layer.attn_output, scratch.ssm.out.data(),
+                    scratch.attention.output.data(), hidden_size,
+                    attention_size);
     } else {
-      LaunchProjection(layer.attn_qkv, scratch.decode.normed.data(),
-                       scratch.ssm.qkv.data(), batch_size, ssm_qkv_size,
-                       hidden_size, arena_.stream);
-      LaunchProjection(layer.attn_gate, scratch.decode.normed.data(),
-                       scratch.ssm.gate.data(), batch_size, ssm_inner_size,
-                       hidden_size, arena_.stream);
-      const auto controls =
-          LaunchSsmControls(layer, scratch, batch_size, time_step_rank,
-                            hidden_size, arena_.stream);
+      normalized(layer.attn_qkv, scratch.ssm.qkv.data(), ssm_qkv_size);
+      normalized(layer.attn_gate, scratch.ssm.gate.data(), ssm_inner_size);
+      SsmControls controls;
+      if (shared) {
+        normalized(layer.ssm_alpha, scratch.ssm.alpha.data(), time_step_rank);
+        normalized(layer.ssm_beta, scratch.ssm.beta.data(), time_step_rank);
+        controls = {scratch.ssm.alpha.data(), scratch.ssm.beta.data(),
+                    time_step_rank};
+      } else {
+        controls = LaunchSsmControls(layer, scratch, batch_size, time_step_rank,
+                                     hidden_size, arena_.stream);
+      }
       LaunchSSMConvRecurrenceBatch(
           scratch.ssm.qkv.data(),
           static_cast<const float*>(layer.ssm_conv1d.data),
@@ -825,28 +897,44 @@ QwenGpuExecutor::ForwardVerificationBatchImpl(
           config.ssm_state_size, config.SsmValueSize(), controls.row_stride,
           ssm_inner_size, arena_.stream, arena_.GetRecurrentStateStorage());
 
-      LaunchProjection(layer.ssm_out, scratch.ssm.out.data(),
-                       scratch.attention.output.data(), batch_size, hidden_size,
-                       ssm_inner_size, arena_.stream);
+      project_float(layer.ssm_out, scratch.ssm.out.data(),
+                    scratch.attention.output.data(), hidden_size,
+                    ssm_inner_size);
     }
     if constexpr (Adapted)
       coordinator.lora_->Add(MixerSite(layer_index), scratch.ssm.out.data(),
                              scratch.attention.output.data(), batch_size,
                              arena_.stream);
 
-    LaunchBatchedResidualAdd(
-        scratch.decode.hidden.data(), scratch.attention.output.data(),
-        scratch.decode.hidden.data(), batch_size, hidden_size, arena_.stream);
-    LaunchBatchedRMSNorm(scratch.decode.hidden.data(),
-                         static_cast<const float*>(layer.ffn_norm.data),
-                         scratch.decode.normed.data(), nullptr, batch_size,
-                         hidden_size, 1e-6F, arena_.stream);
+    if (fuse && native(layer.ffn_gate) && native(layer.ffn_up) &&
+        native(layer.ffn_down)) {
+      norm(scratch.decode.hidden.data(), scratch.attention.output.data(),
+           static_cast<const float*>(layer.ffn_norm.data),
+           scratch.decode.hidden.data(), activation, batch_size, hidden_size,
+           1e-6F, arena_.stream);
+      project_quantized(layer.ffn_gate, scratch.ffn.gate.data(),
+                        intermediate_size, hidden_size);
+      project_quantized(layer.ffn_up, scratch.ffn.up.data(), intermediate_size,
+                        hidden_size);
+      swiglu(scratch.ffn.gate.data(), scratch.ffn.up.data(), activation,
+             batch_size, intermediate_size, arena_.stream);
+      project_quantized(layer.ffn_down, scratch.ffn.out.data(), hidden_size,
+                        intermediate_size);
+    } else {
+      LaunchBatchedResidualAdd(
+          scratch.decode.hidden.data(), scratch.attention.output.data(),
+          scratch.decode.hidden.data(), batch_size, hidden_size, arena_.stream);
+      LaunchBatchedRMSNorm(scratch.decode.hidden.data(),
+                           static_cast<const float*>(layer.ffn_norm.data),
+                           scratch.decode.normed.data(), nullptr, batch_size,
+                           hidden_size, 1e-6F, arena_.stream);
 
-    LaunchFfnActivation(layer, scratch, batch_size, intermediate_size,
-                        hidden_size, arena_.stream);
-    LaunchProjection(layer.ffn_down, scratch.ffn.activation.data(),
-                     scratch.ffn.out.data(), batch_size, hidden_size,
-                     intermediate_size, arena_.stream);
+      LaunchFfnActivation(layer, scratch, batch_size, intermediate_size,
+                          hidden_size, arena_.stream);
+      LaunchProjection(layer.ffn_down, scratch.ffn.activation.data(),
+                       scratch.ffn.out.data(), batch_size, hidden_size,
+                       intermediate_size, arena_.stream);
+    }
     if constexpr (Adapted)
       coordinator.lora_->Add(DownSite(layer_index),
                              scratch.ffn.activation.data(),
@@ -904,8 +992,8 @@ QwenGpuExecutor::ForwardVerificationBatchImpl(
                        static_cast<const float*>(weights_.output_norm.data),
                        scratch.decode.normed.data(), nullptr, batch_size,
                        hidden_size, 1e-6F, arena_.stream);
-  LaunchProjection(weights_.output, scratch.decode.normed.data(), logits_buffer,
-                   batch_size, vocab_size, hidden_size, arena_.stream);
+  project_float(weights_.output, scratch.decode.normed.data(), logits_buffer,
+                vocab_size, hidden_size);
   auto* const d_out_tokens = scratch.decode.prompt_tokens.data();
   LaunchBatchedGPUArgmax(logits_buffer, d_out_tokens, batch_size, vocab_size,
                          scratch.ffn.out, arena_.stream);

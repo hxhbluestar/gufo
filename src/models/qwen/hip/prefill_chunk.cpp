@@ -9,6 +9,7 @@
 #include "src/families/qwen/hip_common/gemm_route.hpp"
 #include "src/families/qwen/kernels/ops.hpp"
 #include "src/families/qwen/kernels/ops/prefill_fp16.hpp"
+#include "src/families/qwen/kernels/verify_gemm_27b.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 
 namespace gufo::hip {
@@ -18,7 +19,10 @@ bool UseQwen27bFp16Prefill(const models::QwenModelWeights& weights,
   const auto& config = weights.config;
   // Large Qwen27B low-bit prefill is qualified independently from the Q8
   // target and from the small-batch decode/verification kernels.
-  if (batch < 1024 || config.hidden_size != 5120 ||
+  // Chat snapshots can split the final framing from a long prompt.
+  // Use the native FP16 path on the large part in the WMMA profile.
+  const std::size_t threshold = VerifyWmma27Active(64) ? 768 : 1024;
+  if (batch < threshold || config.hidden_size != 5120 ||
       config.intermediate_size != 17408 || config.num_layers != 64 ||
       config.AttentionSize() != 6144 || config.ssm_inner_size != 6144)
     return false;
@@ -124,12 +128,37 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
                        hidden_size, 1, arena_.stream);
 
   const bool half_prefill = UseQwen27bFp16Prefill(weights_, batch_size);
+  // Fill the last FP16 projection tile when only a few rows are missing.
+  // Extra rows exist solely in the pointwise scratch space. Attention,
+  // recurrent state, captures and the public frontier all keep batch_size.
+  constexpr std::size_t kTile = 256;
+  const auto aligned = (batch_size + kTile - 1) / kTile * kTile;
+  const std::size_t padding =
+      !Adapted && half_prefill && model_->HasVerificationPanels() &&
+              aligned <= arena_.GetMaxBatch() && aligned - batch_size <= 32
+          ? aligned - batch_size
+          : 0;
+  const auto gemm_rows = batch_size + padding;
+  if (padding) {
+    HIP_CHECK(hipMemsetAsync(arena_.d_hidden + batch_size * hidden_size, 0,
+                             padding * hidden_size * sizeof(float),
+                             arena_.stream));
+  }
+  const auto pad_residual_input = [&](std::size_t rows, std::size_t width) {
+    if (padding) {
+      auto* residual_input = static_cast<std::uint16_t*>(arena_.d_scratch_bf16);
+      HIP_CHECK(hipMemsetAsync(residual_input + rows * width, 0,
+                               padding * width * sizeof(std::uint16_t),
+                               arena_.stream));
+    }
+    return rows + padding;
+  };
   const auto gemm_weight = [&](const models::QwenTensorRef& w,
                                const void* bf16_input, const float* fp32_input,
                                float* output, std::size_t m, std::size_t k,
                                const void* q8_act = nullptr) {
     if (half_prefill) {
-      LaunchBatchedQuantGEMMFp16(w.type, w.data, bf16_input, output, batch_size,
+      LaunchBatchedQuantGEMMFp16(w.type, w.data, bf16_input, output, gemm_rows,
                                  m, k, arena_.stream);
       return;
     }
@@ -232,6 +261,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
     const std::size_t output_first_row =
         final_output_tile ? ((batch_size - 1) / 256) * 256 : 0;
     const std::size_t output_rows = batch_size - output_first_row;
+    const std::size_t ffn_rows = output_rows + padding;
     float* const output_hidden =
         arena_.d_hidden + output_first_row * hidden_size;
     const auto route_resolution = ResolveQwenLayerRouteWithReasons(
@@ -275,7 +305,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
     if (half_prefill) {
       LaunchBatchedRMSNormFp16(arena_.d_hidden, nullptr,
                                static_cast<const float*>(layer.attn_norm.data),
-                               nullptr, arena_.d_scratch_bf16, batch_size,
+                               nullptr, arena_.d_scratch_bf16, gemm_rows,
                                hidden_size, eps, arena_.stream);
     } else if (norm_feeds_q8_only) {
       LaunchBatchedFusedRMSNormQuantizeQ8_1(
@@ -455,7 +485,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
       }
       if (half_prefill) {
         half_output(MixerSite(l), layer.attn_output, arena_.d_scratch_bf16,
-                    arena_.d_attn_out, output_hidden, output_rows,
+                    arena_.d_attn_out, output_hidden,
+                    pad_residual_input(output_rows, attention_size),
                     attention_size);
       } else {
         gemm_weight(layer.attn_output, arena_.d_scratch_bf16, arena_.d_ssm_out,
@@ -552,7 +583,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
       }
       if (half_prefill) {
         half_output(MixerSite(l), layer.ssm_out, arena_.d_scratch_bf16,
-                    arena_.d_attn_out, arena_.d_hidden, batch_size,
+                    arena_.d_attn_out, arena_.d_hidden,
+                    pad_residual_input(batch_size, ssm_inner_size),
                     ssm_inner_size);
       } else {
         gemm_weight(layer.ssm_out, arena_.d_scratch_bf16, arena_.d_ssm_out,
@@ -567,7 +599,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
     if (half_prefill) {
       LaunchBatchedRMSNormFp16(output_hidden, nullptr,
                                static_cast<const float*>(layer.ffn_norm.data),
-                               nullptr, arena_.d_scratch_bf16, output_rows,
+                               nullptr, arena_.d_scratch_bf16, ffn_rows,
                                hidden_size, eps, arena_.stream);
     } else if (ffn_feeds_q8_only) {
       // The post-attention residual add folds into the norm: one pass reads the
@@ -623,17 +655,17 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
       if (half_prefill) {
         const bool paired = TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
             layer.ffn_gate.type, layer.ffn_up.type, layer.ffn_gate.data,
-            layer.ffn_up.data, arena_.d_scratch_bf16, arena_.d_ffn_up,
-            output_rows, intermediate_size, hidden_size, arena_.stream);
+            layer.ffn_up.data, arena_.d_scratch_bf16, arena_.d_ffn_up, ffn_rows,
+            intermediate_size, hidden_size, arena_.stream);
         if (!paired) {
           LaunchBatchedQuantGEMMFp16(layer.ffn_gate.type, layer.ffn_gate.data,
                                      arena_.d_scratch_bf16, arena_.d_ffn_gate,
-                                     output_rows, intermediate_size,
-                                     hidden_size, arena_.stream);
+                                     ffn_rows, intermediate_size, hidden_size,
+                                     arena_.stream);
           LaunchBatchedQuantGEMMSwiGLUFp16(
               layer.ffn_up.type, layer.ffn_up.data, arena_.d_scratch_bf16,
-              arena_.d_ffn_gate, arena_.d_ffn_up, output_rows,
-              intermediate_size, hidden_size, arena_.stream);
+              arena_.d_ffn_gate, arena_.d_ffn_up, ffn_rows, intermediate_size,
+              hidden_size, arena_.stream);
         }
         ffn_down_input = arena_.d_ffn_up;
       } else if (fused_dual_swiglu) {
@@ -689,7 +721,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
 
     if (half_prefill) {
       half_output(DownSite(l), layer.ffn_down, ffn_down_input, arena_.d_ffn_out,
-                  output_hidden, output_rows, intermediate_size);
+                  output_hidden, ffn_rows, intermediate_size);
     } else {
       gemm_weight(layer.ffn_down, ffn_down_input, arena_.d_ffn_act,
                   arena_.d_ffn_out, hidden_size, intermediate_size,

@@ -37,6 +37,96 @@ void Expect(bool condition, std::string_view message) {
   }
 }
 
+void TestGreedyPrefixes() {
+  // Preserve bounded, deterministic and nonempty prefixes even beside a
+  // nearly finished peer. Include each neural anchor in the tile budget.
+  using gufo::speculative::ChooseNeuralWidths;
+  using gufo::speculative::NeuralBudget;
+  std::array<NeuralBudget, 8> jobs{};
+  for (unsigned size = 1; size <= 8; ++size) {
+    for (unsigned phase = 0; phase < 16; ++phase) {
+      unsigned total = size;
+      for (unsigned j = 0; j < size; ++j) {
+        jobs[j] = {(phase + 3 * j) % 8, float(j)};
+        total += jobs[j].limit;
+      }
+      auto batch = std::span(jobs).first(size);
+      const auto result = ChooseNeuralWidths(batch);
+      unsigned budget = size;
+      for (unsigned j = 0; j < size; ++j) {
+        Expect(result[j] >= std::min(2U, jobs[j].limit) &&
+                   result[j] <= jobs[j].limit,
+               "neural proposal respects individual limits");
+        budget += result[j];
+      }
+      Expect(budget == std::min(total, size <= 4 ? 16U : 32U),
+             "neural allocation respects tile limits");
+    }
+  }
+  using gufo::speculative::ChooseVerificationPrefixes;
+  using gufo::speculative::GreedyBlock;
+  std::array<GreedyBlock, 8> blocks{};
+  // All logits in an eligible greedy batch still correspond to prefixes,
+  // including near the sequence limit and beside target-only requests.
+  for (unsigned size = 1; size <= 8; ++size) {
+    auto batch = std::span(blocks).first(size);
+    for (unsigned mask = 0; mask < (1U << size); ++mask) {
+      for (unsigned j = 0; j < size; ++j) {
+        auto& b = batch[j];
+        b.lookup = ((mask >> j) & 1U) != 0;
+        b.count = b.lookup ? 15U : (j + mask) % 8;
+        b.confidence.fill(j % 2 ? .82F : .24F);
+      }
+      const auto selected = ChooseVerificationPrefixes(batch);
+      Expect(selected == ChooseVerificationPrefixes(batch),
+             "greedy planner replays the same decision");
+      unsigned occupied = 8;
+      for (unsigned j = 0; j < size; ++j) {
+        Expect(selected[j] >= std::min(2U, batch[j].count) &&
+                   selected[j] <= batch[j].count,
+               "greedy planner keeps nonempty bounded prefixes");
+        occupied += selected[j];
+      }
+      Expect(occupied <= (size >= 5 ? gufo::speculative::kGreedyRowLimit : 64),
+             "greedy planner reserves target-only anchors");
+    }
+  }
+  for (auto& b : blocks) {
+    b.count = 7;
+    b.lookup = false;
+    b.confidence.fill(.15F);
+  }
+  auto group = std::span(blocks).first(4);
+  const auto short_width = ChooseVerificationPrefixes(group);
+  group[3].confidence.fill(.99F);
+  const auto confident = ChooseVerificationPrefixes(group);
+  Expect(confident[3] > short_width[3] && confident[3] > confident[0],
+         "more confident proposals receive the free rows");
+  for (auto& b : blocks) {
+    b.lookup = true;
+    b.count = 63;
+  }
+  // Seven long lookups may be joined by a request on its final token. The
+  // latter skips the draft backend yet still consumes a target anchor.
+  const auto seven = ChooseVerificationPrefixes(std::span(blocks).first(7));
+  unsigned rows_with_last_peer = 8;
+  for (auto width : seven)
+    rows_with_last_peer += width;
+  Expect(rows_with_last_peer <= gufo::speculative::kGreedyRowLimit,
+         "a target-only peer must fit beside the longest proposals");
+  const auto copies = ChooseVerificationPrefixes(blocks);
+  for (auto n : copies)
+    Expect(n == 9, "long copies share the available rows evenly");
+  group[1].lookup = false;
+  bool rejected = false;
+  try {
+    (void)ChooseVerificationPrefixes(group);
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  Expect(rejected, "a neural proposal cannot exceed the selector width");
+}
+
 void TestLengthController() {
   using gufo::speculative::DFlashDraftPolicy;
   using gufo::speculative::DFlashLengthController;
@@ -1047,6 +1137,7 @@ void TestHistoryLookup(
 int main(int argc, const char* const* argv) {
   try {
     TestLengthController();
+    TestGreedyPrefixes();
     const char* base_path =
         argc > 1 ? argv[1] : std::getenv("GUFO_QWEN27B_MODEL");
     const char* draft_path =

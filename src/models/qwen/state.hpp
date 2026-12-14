@@ -27,6 +27,10 @@ struct QwenTensorRef {
   /// Bytes available from `data` to the end of its mapped storage region.
   /// Synthetic/in-process tensors default to unbounded trusted storage.
   std::size_t available_bytes = std::numeric_limits<std::size_t>::max();
+  /// Optional device-only view of the same quantized codes. The immutable
+  /// GPU model owns the storage. Alternate shapes use the original view.
+  const void* verification_panel = nullptr;
+  std::size_t verification_width = 0;
 
   [[nodiscard]] bool empty() const noexcept {
     return data == nullptr || num_elements == 0;

@@ -52,9 +52,8 @@ struct TextSchedulerPolicy {
   /// disables it.
   std::chrono::milliseconds stall_timeout{0};
   bool log_progress{false};
-  /// Internal prompt granularity of the scheduling policy
-  /// (sched::kPrefillUnitTokens); tests shrink it to keep prompts small.
-  std::size_t prefill_unit_tokens{sched::kPrefillUnitTokens};
+  /// Testing override for the runner's preferred scheduling granularity.
+  std::optional<std::size_t> prefill_unit_tokens;
   /// How often an idle scheduler lets the pool return memory only running
   /// work holds (TextRunnerPool::Idle): a /proc/meminfo read when nothing is
   /// held.

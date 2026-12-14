@@ -13,6 +13,7 @@
 
 #include "src/families/qwen/kernels/dflash_kernels.hpp"
 #include "src/families/qwen/kernels/ops.hpp"
+#include "src/families/qwen/kernels/verify_gemm_27b.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/mtp/detail/allocation.hpp"
 
@@ -272,7 +273,8 @@ void QwenDFlashGpuExecutor::InjectTargetContextBatch(
 
 std::vector<speculative::DraftProposal>
 QwenDFlashGpuExecutor::ForwardBlockBatch(
-    std::span<const QwenDFlashBlockRequest> requests) {
+    std::span<const QwenDFlashBlockRequest> requests,
+    std::span<float> greedy_ranking) {
   for (const auto& request : requests) {
     if (request.executor)
       request.executor->CheckContinuation();
@@ -333,6 +335,8 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
   }
   const auto rows = offsets[requests.size()];
   const auto proposal_rows = rows - requests.size();
+  if (!greedy_ranking.empty() && greedy_ranking.size() < proposal_rows)
+    throw std::invalid_argument("DFlash2 ranking buffer is too small");
   const auto hidden_size = config.hidden_size;
   const auto intermediate_size = config.intermediate_size;
   const auto query_size = config.AttentionSize();
@@ -384,10 +388,25 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
                                weights.token_embedding.type, scratch.tokens,
                                scratch.hidden, rows, hidden_size, stream);
   emit("embedding", scratch.hidden, hidden_size);
+  const bool greedy = coordinator.d_quantized_input_ &&
+                      std::ranges::all_of(requests, [](const auto& req) {
+                        return req.temperature == 0.F;
+                      });
+  const auto project_rows = [&](const models::QwenTensorRef& weight,
+                                const float* input, float* output,
+                                std::size_t count, std::size_t output_size,
+                                std::size_t input_size) {
+    if (greedy && count > 8 &&
+        TryLaunchVerifyGemm27(weight.type, weight.data, input, output, count,
+                              output_size, input_size, stream,
+                              coordinator.d_quantized_input_))
+      return;
+    ProjectBlock(weight, input, output, count, output_size, input_size, stream);
+  };
   const auto project = [&](const models::QwenTensorRef& weight,
                            const float* input, float* output,
                            std::size_t output_size, std::size_t input_size) {
-    ProjectBlock(weight, input, output, rows, output_size, input_size, stream);
+    project_rows(weight, input, output, rows, output_size, input_size);
   };
   const auto convolve = [&](const float* input, const float* base,
                             std::uint32_t direction) {
@@ -517,8 +536,8 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
   const std::size_t stride =
       subset_requests == requests.size() ? prefix : config.vocab_size;
   constexpr std::uint32_t kDraftRows = speculative::kDraftVocabExtraRows;
-  ProjectBlock(weights.output, scratch.hidden, scratch.logits, proposal_rows,
-               stride, hidden_size, stream);
+  project_rows(weights.output, scratch.hidden, scratch.logits, proposal_rows,
+               stride, hidden_size);
   for (std::size_t index = 0; index < requests.size(); ++index) {
     const auto& request = requests[index];
     if (!request.draft_subset)
@@ -563,7 +582,8 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
                                                    kDraftRows,
                                            request.executor->d_draft_ids_,
                                            kDraftRows}
-            : kernels::DFlashSelectorVocab{}};
+            : kernels::DFlashSelectorVocab{},
+        !greedy_ranking.empty()};
   }
   kernels::LaunchDFlashSelectorBatch(
       scratch.logits, scratch.selector, weights.selector_predecessor.data,
@@ -573,6 +593,11 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
       std::span(sequences).first(requests.size()), config.vocab_size,
       draft.selector_rank, draft.selector_top_k, stream,
       static_cast<std::uint32_t>(stride));
+  if (!greedy_ranking.empty()) {
+    HIP_CHECK(hipMemcpyAsync(greedy_ranking.data(), scratch.confidences,
+                             proposal_rows * sizeof(float),
+                             hipMemcpyDeviceToHost, stream));
+  }
   for (std::size_t index = 0; index < requests.size(); ++index) {
     const auto& request = requests[index];
     auto& proposal = proposals[index];

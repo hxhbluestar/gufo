@@ -33,6 +33,7 @@
 
 #include "src/families/qwen/kernels/ops.hpp"
 #include "src/families/qwen/kernels/ops/prefill_fp16.hpp"
+#include "src/families/qwen/kernels/verify_panel_27b.hpp"
 #include "src/runtime/hip/hip_utils.hpp"
 #include "src/runtime/quant/ggml_dequant.hpp"
 #include "tests/support/hip_device_buffer.hpp"
@@ -543,6 +544,87 @@ void TestPackedProjectionSwiGLU(const FormatCase& format) {
 // Compare against independently decoded weights and FP64 dot products, not
 // against the quantized activation that the implementation itself produces.
 // Every format shares this test; large and ragged tiles exercise both stores.
+// Include every dispatch edge, incomplete waves and an expansion with enough
+// output channels to take the wider route. An independent native FP16 kernel
+// consumes the original GGUF bytes with no knowledge of the panel layout.
+void TestVerificationPanels(const FormatCase& format) {
+  using gufo::test::DeviceBuffer;
+  using Quant = gufo::core::GgmlType;
+  const bool unsupported =
+      format.type == Quant::kQ3_K || format.type == Quant::kIQ3_S;
+  bool passed = gufo::hip::VerificationPanelBytes(format.type, 48, kK) == 0 &&
+                gufo::hip::VerificationPanelBytes(format.type, 128, 128) == 0 &&
+                gufo::hip::VerificationPanelBytes(format.type, 0, kK) == 0;
+  for (std::size_t m : {256U, 17408U}) {
+    const std::size_t k = m == 256 ? kK : 256;
+    const auto bytes = gufo::hip::VerificationPanelBytes(format.type, m, k);
+    if (unsupported || bytes == 0) {
+      passed &= unsupported && bytes == 0;
+      continue;
+    }
+
+    DeviceBuffer<std::uint8_t> weights(
+        MakeWeights(format.type, m, k, 0x7A185U));
+    DeviceBuffer<std::uint8_t> panels(bytes);
+    gufo::hip::PackVerificationPanel(format.type, weights.data(), panels.data(),
+                                     m, k, nullptr);
+    std::uint32_t state = 0x2D149U;
+    std::vector<float> x(gufo::hip::kMaxPanelRows * k);
+    for (float& v : x)
+      v = std::bit_cast<float>((NextRandom(state) & 0x807FFFFFU) | 0x3C000000U);
+    DeviceBuffer<float> input(x);
+    DeviceBuffer<std::uint16_t> half(x.size());
+    gufo::hip::LaunchFloatToFp16(input.data(), half.data(), x.size(), nullptr);
+    for (const auto n :
+         {9U, 16U, 17U, 32U, 33U, 48U, 49U, 64U, 65U, 80U, 81U, 96U}) {
+      DeviceBuffer<float> expected(n * m), result(n * m);
+      HIP_CHECK(hipMemset(result.data(), 0xff, n * m * sizeof(float)));
+      gufo::hip::LaunchBatchedQuantGEMMFp16(format.type, weights.data(),
+                                            half.data(), expected.data(), n, m,
+                                            k, nullptr);
+      gufo::hip::LaunchVerificationPanel(format.type, panels.data(),
+                                         half.data(), result.data(), n, m, k,
+                                         nullptr);
+      const auto ref = expected.CopyToHost();
+      const auto out = result.CopyToHost();
+      const bool equal =
+          std::ranges::all_of(out, [](float v) { return std::isfinite(v); }) &&
+          std::memcmp(ref.data(), out.data(), n * m * sizeof(float)) == 0;
+      if (!equal)
+        std::cerr << "panel mismatch " << format.name << " n=" << n
+                  << " m=" << m << " k=" << k << '\n';
+      passed &= equal;
+    }
+  }
+  std::cout << (passed ? "[ OK ] " : "[FAIL] ") << "verification panel "
+            << format.name << '\n';
+  if (!passed)
+    g_failed = true;
+}
+
+void TestVerificationSwiGlu() {
+  using gufo::test::DeviceBuffer;
+  constexpr std::size_t n = 47, k = 17408;
+  std::vector<float> g(n * k), u(n * k);
+  std::uint32_t state = 0x5214U;
+  for (std::size_t i = 0; i < g.size(); ++i) {
+    g[i] = static_cast<float>(NextRandom(state) & 65535U) / 2048.0F - 16.0F;
+    u[i] = static_cast<float>(NextRandom(state) & 65535U) / 4096.0F - 8.0F;
+  }
+  DeviceBuffer<float> gate(g), up(u), activation(g.size());
+  DeviceBuffer<std::uint16_t> expected(g.size()), result(g.size());
+  gufo::hip::LaunchBatchedSwiGLUActivation(
+      gate.data(), up.data(), activation.data(), nullptr, n * k, nullptr);
+  gufo::hip::LaunchFloatToFp16(activation.data(), expected.data(), n * k,
+                               nullptr);
+  gufo::hip::LaunchVerificationSwiGlu(gate.data(), up.data(), result.data(), n,
+                                      k, nullptr);
+  const bool passed = result.CopyToHost() == expected.CopyToHost();
+  std::cout << (passed ? "[ OK ] " : "[FAIL] ") << "verification SwiGLU\n";
+  if (!passed)
+    g_failed = true;
+}
+
 void TestFp16Prefill(const FormatCase& format, std::size_t rows,
                      std::size_t batch) {
   using gufo::test::DeviceBuffer;
@@ -806,6 +888,9 @@ int main(int argc, char** argv) {
     TestSmallBatchExactness(q4, 3, 17408, 5120);
     return g_failed ? 1 : 0;
   }
+  TestVerificationSwiGlu();
+  for (const auto& format : kFormats)
+    TestVerificationPanels(format);
   TestFp16Norm();
   for (const auto& format : kFormats) {
     TestFp16Prefill(format, 4097, 257);

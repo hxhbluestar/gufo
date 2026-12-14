@@ -306,6 +306,24 @@ void TestSelectorZeroUniform() {
   gufo::test::Expect(
       selected.CopyToHost()[0] == 1 && confidence.CopyToHost()[0] == 1.0F,
       "a zero random draw must not select zero probability");
+
+  // A zero predecessor leaves the top two scores at 1 and 0. Ranking is
+  // diagnostic and must not change greedy IDs or one-hot probabilities.
+  DeviceBuffer<std::uint32_t> tokens(std::vector<std::uint32_t>{0, 0});
+  std::array<gufo::hip::kernels::DFlashSelectorSequence, 1> batch{{{1, 0.F}}};
+  batch[0].rank_greedy = true;
+  gufo::hip::kernels::LaunchDFlashSelectorBatch(
+      logits.data(), projected.data(), predecessors.data(), successors.data(),
+      tokens.data(), confidence.data(), scores.data(), ids.data(),
+      uniform.data(), candidates.data(), probabilities.data(), batch, 3, 1, 2,
+      nullptr);
+  const auto mass = probabilities.CopyToHost();
+  gufo::test::Expect(
+      tokens.CopyToHost()[1] == 0 && candidates.CopyToHost()[0] == 0 &&
+          mass[0] == 1.F && mass[1] == 0.F &&
+          std::abs(confidence.CopyToHost()[0] - 1.F / (1.F + std::exp(-1.F))) <
+              2e-6F,
+      "greedy ranking must not affect sampling");
 }
 
 void TestBatchedSelector() {

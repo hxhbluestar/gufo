@@ -101,6 +101,9 @@ struct DFlashSelectorSequence {
   float temperature;
   DFlashSampling sampling;
   DFlashSelectorVocab vocab{};
+  // Optionally report a softmax confidence for ranking greedy prefixes.
+  // The selected ID and its one-hot proposal probabilities are unchanged.
+  bool rank_greedy{false};
 };
 
 // Proposal rows are contiguous by sequence. Each token sequence includes its

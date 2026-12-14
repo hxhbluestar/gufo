@@ -15,7 +15,8 @@ Policy::Policy(PolicyOptions options) : options_(options) {
     throw std::invalid_argument(
         "text runner declares no scheduling profile "
         "(TextRunnerDescriptor::scheduling)");
-  if (profile.max_layer_groups == 0 || profile.max_yield_decode_width == 0)
+  if (profile.max_layer_groups == 0 || profile.max_yield_decode_width == 0 ||
+      profile.prefill_unit_tokens == 0)
     throw std::invalid_argument("invalid text scheduling profile");
 }
 

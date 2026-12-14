@@ -204,7 +204,8 @@ public:
   /// Shared projections with independent attention, convolution and selector
   /// boundaries. A single request retains the ordinary block execution.
   [[nodiscard]] static std::vector<speculative::DraftProposal>
-  ForwardBlockBatch(std::span<const QwenDFlashBlockRequest> requests);
+  ForwardBlockBatch(std::span<const QwenDFlashBlockRequest> requests,
+                    std::span<float> greedy_ranking = {});
 
   [[nodiscard]] std::unique_ptr<QwenDFlashGpuSnapshot> SaveSnapshot() const;
   void RestoreSnapshot(const QwenDFlashGpuSnapshot& snapshot);
@@ -273,6 +274,8 @@ private:
   std::vector<float*> d_injected_v_;
 
   // GPU Scratch buffers
+  // Private to this executor's stream, including batched draft forwards.
+  std::uint8_t* d_quantized_input_{nullptr};
   float* d_target_features_{nullptr};
   float* d_fused_features_{nullptr};
   float* d_block_hidden_{nullptr};
@@ -311,7 +314,7 @@ struct QwenDFlashGpuDraftConfig {
   speculative::DFlashDraftPolicy policy{
       speculative::DFlashDraftPolicy::kAdaptive};
   /// Verification rows (anchor included) a prompt-lookup copy of a request
-  /// decoding alone may grow to; at most max_draft_tokens + 1 disables it.
+  /// may grow to. At most max_draft_tokens + 1 disables wide copies.
   std::uint32_t max_copy_rows{0};
 };
 
@@ -437,7 +440,8 @@ private:
       std::span<const speculative::DraftProposalRequest> requests);
   [[nodiscard]] std::optional<speculative::DraftProposal> TryLookup(
       std::span<const tokenization::TokenId> tokens, std::uint32_t position,
-      std::uint32_t limit, bool sampled, std::uint32_t cap);
+      std::uint32_t limit, bool sampled, std::uint32_t cap,
+      bool planned = false);
   [[nodiscard]] std::optional<speculative::DraftProposal> TryGrammarDraft(
       std::uint32_t position, std::uint32_t limit, bool sampled,
       const sampling::SamplerState* sampler, std::size_t minimum);

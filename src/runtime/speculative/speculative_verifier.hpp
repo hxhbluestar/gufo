@@ -25,6 +25,9 @@ struct SpeculativeOptions {
   bool enable_adaptive_draft_length{true};
   bool use_batched_verification{false};
   bool retain_frontier_logits{false};
+  /// Targets which can share one weight read across a whole greedy cohort
+  /// can prefer that single pass to retrying surviving two-row chunks.
+  bool verify_whole_greedy_batch{false};
 };
 
 /// Generation contract for speculative decoding: a token budget plus the

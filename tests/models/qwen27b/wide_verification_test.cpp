@@ -7,6 +7,7 @@
 // so it loads the 27B GGUF named by GUFO_QWEN27B_MODEL.
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -163,6 +164,69 @@ std::size_t CheckChain(Executor& executor,
   return cases;
 }
 
+// A prompt copy can share a pass with short neural chains. Exercise both
+// sides of the old eight-row limit, both aggregate widths and rollback at
+// different positions in each session. This is an exact-mode regression.
+std::size_t CheckMixedCopies(
+    const std::shared_ptr<const gufo::hip::QwenGpuModel>& model,
+    unsigned extra_rows) {
+  const std::array<unsigned, 8> widths{16 + extra_rows, 4, 9, 3, 15, 5, 8, 4};
+  constexpr std::array<unsigned, 8> keep{9, 1, 8, 2, 12, 3, 7, 4};
+  constexpr std::size_t count = std::tuple_size_v<decltype(widths)>;
+  std::array<std::unique_ptr<Executor>, count> sessions;
+  std::array<gufo::hip::QwenGpuVerificationItem, count> batch;
+  std::array<Rows, count> expected;
+  std::array<std::vector<Token>, count> chains;
+  std::array<std::vector<std::vector<float>>, count> continued;
+  for (std::size_t i = 0; i < count; ++i) {
+    sessions[i] = std::make_unique<Executor>(model, 512);
+    auto& session = *sessions[i];
+    session.SetPromptHiddenCapture(true, kTargetLayers);
+    const auto position = static_cast<std::uint32_t>(117 + 3 * i);
+    (void)session.ForwardPromptBatch(Tokens(position, 1009 + i));
+    auto prompt = session.SaveSnapshot(position);
+    chains[i] = Tokens(widths[i], 6899 + i);
+    expected[i] = Reference(session, chains[i], position, widths[i]);
+    session.RestoreSnapshot(*prompt);
+    (void)Reference(session, chains[i], position, keep[i]);
+    continued[i] = Decode(session, position + keep[i]);
+    session.RestoreSnapshot(*prompt);
+    session.SaveState(position);
+    batch[i] = {&session, chains[i], position, true};
+  }
+  auto oversized = batch;
+  // Always try one row beyond the physical cap. Neither the rejection
+  // nor a full-width pass may corrupt any session's pinned state.
+  auto extra = Tokens(widths.back() + Executor::kMaxCombinedVerificationRows -
+                          64 - extra_rows + 1,
+                      9829);
+  oversized.back().tokens = extra;
+  bool rejected = false;
+  try {
+    (void)Executor::ForwardVerificationBatch(oversized);
+  } catch (const std::length_error&) {
+    rejected = true;
+  }
+  Expect(rejected, "overfull verification must fail before touching a session");
+  const auto result = Executor::ForwardVerificationBatch(batch);
+  Expect(result.size() == count, "mixed verification lost a session");
+  for (std::size_t i = 0; i < count; ++i) {
+    auto& session = *sessions[i];
+    Expect(
+        result[i] == expected[i].predictions &&
+            BitEqual(session.GetVerificationLogits(), expected[i].logits) &&
+            BitEqual(session.GetVerificationHiddenStates(), expected[i].hidden),
+        "mixed verification changed predictions, logits or draft features");
+    session.RestoreState();
+    session.CommitVerificationChunk(batch[i].tokens.first(keep[i]),
+                                    batch[i].position);
+    session.FinishVerification();
+    Expect(Decode(session, batch[i].position + keep[i]) == continued[i],
+           "mixed verification rollback changed continued logits");
+  }
+  return count;
+}
+
 }  // namespace
 
 int main(int argc, const char* const* argv) {
@@ -194,6 +258,10 @@ int main(int argc, const char* const* argv) {
                                       std::size_t{20}, std::size_t{9}})
         cases += CheckChain(*executor, *prompt_state, prompt_size, width);
     }
+    executor.reset();
+    cases += CheckMixedCopies(model, 0);
+    cases +=
+        CheckMixedCopies(model, Executor::kMaxCombinedVerificationRows - 64);
     std::cout << "Qwen27B wide verification checks passed (" << cases
               << " cases).\n";
     return 0;

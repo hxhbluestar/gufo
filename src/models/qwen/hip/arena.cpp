@@ -16,6 +16,7 @@
 
 #include "src/families/qwen/hip_common/attention_policy.hpp"
 #include "src/families/qwen/kernels/ops/gemm.hpp"
+#include "src/families/qwen/kernels/verify_gemm_27b.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 
 namespace gufo::hip {
@@ -346,11 +347,28 @@ std::size_t QwenGpuSnapshot::SerializeCompact(
   return destination.size();
 }
 
+/// A smaller prompt workspace offsets the extra weight panels for the
+/// explicitly accelerated 27B configuration. KV and position capacity stay
+/// at the configured context length.
+bool UseCompactVerification(const core::ModelConfig& config) noexcept {
+  return config.hidden_size == 5120 && config.intermediate_size == 17408 &&
+         config.num_layers == 64 && config.AttentionSize() == 6144 &&
+         config.ssm_inner_size == 6144 && VerifyWmma27Active(64);
+}
+
+std::uint32_t QwenGpuArena::PromptBatchLimit(
+    const core::ModelConfig& config) noexcept {
+  // Keep three 512-token prompt units per pass. The context and KV tiles
+  // are independent. Each session retains its own activation scratch.
+  return UseCompactVerification(config) ? 1536U : kMaxPromptBatch;
+}
+
 QwenGpuMemoryUsage QwenGpuArena::EstimateMemoryUsage(
     const core::ModelConfig& config, std::uint32_t max_context,
     QwenExecutionPolicy policy) {
   const std::size_t context = std::max(max_context, 1U);
-  const std::size_t batch = std::min<std::size_t>(context, kMaxPromptBatch);
+  const std::size_t batch =
+      std::min<std::size_t>(context, PromptBatchLimit(config));
   const std::size_t hidden = config.hidden_size;
   const std::size_t intermediate = config.intermediate_size;
   const std::size_t attention = config.AttentionSize();
@@ -435,6 +453,9 @@ gufo::mem::StateDeclaration QwenGpuArena::DeclareState(
   gufo::mem::StateDeclaration state(kKvTileRows);
   const std::size_t planes =
       CheckedMultiply(2, config.FullAttentionLayerCount());
+  // A recurrent-only stack has no K/V planes to declare or back.
+  if (planes == 0)
+    return state;
   (void)state.Context(
       {.row_bytes =
            fp16 ? CheckedMultiply(CheckedMultiply(config.num_key_value_heads,
@@ -794,7 +815,7 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
                            QwenExecutionPolicy policy)
     : config_(config),
       max_context_(std::max(max_context, 1U)),
-      max_batch_(std::min(max_context_, kMaxPromptBatch)),
+      max_batch_(std::min(max_context_, PromptBatchLimit(config))),
       policy_(policy) {
   try {
     HIP_CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
@@ -889,11 +910,13 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
     if (!state_)
       throw std::runtime_error("Qwen K/V allocation failed: " + kv_error);
     account_ = state_->account();
-    kv_region_ = state_->region(0);
-    if (fp16_kv)
-      d_attention_kv_f16 = kv_region_->data();
-    else
-      d_kv_cache = static_cast<float*>(kv_region_->data());
+    if (config_.FullAttentionLayerCount() != 0) {
+      kv_region_ = state_->region(0);
+      if (fp16_kv)
+        d_attention_kv_f16 = kv_region_->data();
+      else
+        d_kv_cache = static_cast<float*>(kv_region_->data());
+    }
 
     const std::size_t total_conv =
         num_layers * ssm_qkv_size * config_.ssm_conv_kernel;

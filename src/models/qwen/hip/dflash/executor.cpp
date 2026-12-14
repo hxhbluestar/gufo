@@ -81,6 +81,22 @@ constexpr std::size_t kDFlashMaxSharedBatch = 8;
 
 constexpr std::uint32_t kDraftRows = speculative::kDraftVocabExtraRows;
 
+// A single allocation covers the longest context injection and the largest
+// aggregate draft block. The exact path needs no activation scratch.
+std::size_t DraftQuantBytes(const QwenDFlashGpuModel& model,
+                            std::size_t injection) {
+  if (!VerifyWmma27Active(64) ||
+      model.GetWeights().output.type != core::GgmlType::kQ6_K)
+    return 0;
+  const auto& config = model.GetConfig();
+  const auto& draft = model.GetDFlashConfig();
+  const auto width = std::max<std::size_t>(
+      {config.hidden_size, config.intermediate_size, config.AttentionSize(),
+       draft.target_layer_ids.size() * config.hidden_size});
+  return QuantizedActivationBytes(
+      std::max<std::size_t>(injection, 8U * draft.block_size), width);
+}
+
 /// The session's draft table (draft_vocab.hpp): head rows, IDs and one block
 /// of scores. Zero when the model drafts over the full head.
 std::size_t DraftTableBytes(const QwenDFlashGpuModel& model) {
@@ -292,6 +308,8 @@ void QwenDFlashGpuExecutor::Allocate() {
     scratch_bytes_ += elements * sizeof(*pointer);
   };
   // Scratch buffers for prompt injection & block drafting
+  if (auto bytes = DraftQuantBytes(*model_, injection_capacity_))
+    allocate_scratch(d_quantized_input_, bytes);
   allocate_scratch(d_target_features_, injection_capacity_ * enc_in_dim);
   allocate_scratch(
       d_fused_features_,
@@ -515,6 +533,11 @@ void QwenDFlashGpuExecutor::RunInjectGemm(const models::QwenTensorRef& weight,
   if (weight.data == nullptr || num_tokens == 0) {
     return;
   }
+  if (d_quantized_input_ && num_tokens > kDFlashMaxSharedBatch &&
+      TryLaunchVerifyGemm27(weight.type, weight.data, input, output, num_tokens,
+                            output_size, input_size, stream_,
+                            d_quantized_input_))
+    return;
   // Share weight reads across tokens without rounding the FP32 features.
   // Sixteen rows amortize the large BF16 feature projection best; quantized
   // projections and tails use the existing kernels for up to eight rows.
@@ -562,6 +585,8 @@ void QwenDFlashGpuExecutor::Free() noexcept {
       ptr = nullptr;
     }
   }
+  if (d_quantized_input_ != nullptr)
+    (void)hipFree(d_quantized_input_);
   if (d_target_features_ != nullptr)
     (void)hipFree(d_target_features_);
   if (d_fused_features_ != nullptr)
@@ -675,6 +700,7 @@ QwenGpuMemoryUsage QwenDFlashGpuExecutor::EstimateMemoryUsage(
     usage.temporary_scratch_bytes +=
         block * config.intermediate_size * sizeof(hip_bfloat16);
   usage.temporary_scratch_bytes += DraftTableBytes(model);
+  usage.temporary_scratch_bytes += DraftQuantBytes(model, injection);
   if (max_batch_width > 1 && config.head_dim <= 256)
     usage.temporary_scratch_bytes += BatchScratchBytes(
         model, max_batch_width * std::min<std::size_t>(block, max_context));

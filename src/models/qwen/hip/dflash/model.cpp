@@ -211,7 +211,7 @@ models::QwenTensorRef PackBlockMatrix(const models::QwenTensorRef& source,
 
 void PackDFlashWeights(speculative::QwenDFlashWeights& weights,
                        std::vector<void*>& allocations,
-                       std::size_t& packed_bytes) {
+                       std::size_t& packed_bytes, bool packed_injection) {
   const auto& cfg = weights.config;
   const auto& df_cfg = weights.dflash_config;
   const std::size_t hidden = cfg.hidden_size;
@@ -221,11 +221,15 @@ void PackDFlashWeights(speculative::QwenDFlashWeights& weights,
       static_cast<std::size_t>(cfg.num_key_value_heads) * cfg.head_dim;
   const std::size_t enc_in_dim = df_cfg.target_layer_ids.size() * hidden;
 
+  // Short feature updates are bandwidth-bound. For the accelerated
+  // target, reuse the draft's block format directly in the projection
+  // and K/V paths. PackBlockMatrix retains BF16 for unsupported formats.
+  const auto pack_context = packed_injection ? PackBlockMatrix : PackMatrixBf16;
   // Feature Fusion Encoder
   weights.fc_norm =
       CopyVectorF32(weights.fc_norm, hidden, allocations, packed_bytes);
-  weights.fc_projection = PackMatrixBf16(weights.fc_projection, hidden,
-                                         enc_in_dim, allocations, packed_bytes);
+  weights.fc_projection = pack_context(weights.fc_projection, hidden,
+                                       enc_in_dim, allocations, packed_bytes);
 
   weights.output_norm =
       CopyVectorF32(weights.output_norm, hidden, allocations, packed_bytes);
@@ -249,13 +253,10 @@ void PackDFlashWeights(speculative::QwenDFlashWeights& weights,
         CopyVectorF32(transformer.attn_norm, hidden, allocations, packed_bytes);
     transformer.attn_q = PackBlockMatrix(transformer.attn_q, attention, hidden,
                                          allocations, packed_bytes);
-    // Prompt target-feature injection projects a full context through K/V
-    // with the dense batched GEMM path, so these two matrices retain BF16
-    // storage even when the draft artifact is Q8_0.
-    transformer.attn_k = PackMatrixBf16(transformer.attn_k, kv, hidden,
-                                        allocations, packed_bytes);
-    transformer.attn_v = PackMatrixBf16(transformer.attn_v, kv, hidden,
-                                        allocations, packed_bytes);
+    transformer.attn_k =
+        pack_context(transformer.attn_k, kv, hidden, allocations, packed_bytes);
+    transformer.attn_v =
+        pack_context(transformer.attn_v, kv, hidden, allocations, packed_bytes);
     transformer.attn_output = PackBlockMatrix(
         transformer.attn_output, hidden, attention, allocations, packed_bytes);
     transformer.attn_q_norm = CopyVectorF32(
@@ -382,7 +383,8 @@ std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::Create(
       core::PrefaultMappedRange(region.data, region.size);
 
     // Pack all private DFlash matrices and vectors into GPU device memory
-    PackDFlashWeights(weights, allocations, packed_bytes);
+    PackDFlashWeights(weights, allocations, packed_bytes,
+                      target_model->HasVerificationPanels());
 
     // Unconditionally bind GPU device pointers from the target model for tied
     // weights

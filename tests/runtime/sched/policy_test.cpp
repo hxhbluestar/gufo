@@ -181,6 +181,29 @@ void CustomUnit() {
   assert(work.request == 2 && work.max_tokens == 2048u);
 }
 
+void RunnerPrefillUnit() {
+  constexpr TextSchedulingProfile profile{.pass_tokens = 4096,
+                                          .prefill_unit_tokens = 2048};
+  const Policy normal({.profile = profile, .incremental_prefill = true});
+  const Policy small(
+      {.profile = profile, .incremental_prefill = true, .unit_tokens = 256});
+  std::vector<PrefillingRequest> prefilling{{.remaining_tokens = 9000},
+                                            {.remaining_tokens = 256}};
+  // The only short prompt runs first, leaving no other short peer.
+  for (const Policy* policy : {&normal, &small}) {
+    const auto first = Prefill(policy->Next({.prefilling = prefilling}));
+    assert(first.request == 1 && !first.peer_waiting && !first.max_tokens);
+  }
+  // A second short prompt leaves a waiting peer for both unit sizes.
+  prefilling.push_back({.remaining_tokens = 128});
+  for (const Policy* policy : {&normal, &small}) {
+    const auto next = Prefill(policy->Next({.prefilling = prefilling}));
+    assert(next.request == 2 && next.peer_waiting);
+  }
+  assert(Prefill(normal.Next({.prefilling = prefilling})).max_tokens == 2048u);
+  assert(Prefill(small.Next({.prefilling = prefilling})).max_tokens == 256u);
+}
+
 void PrefillRateTracksRecentWork() {
   PrefillRate rate;
   assert(!rate.Estimate(4096));
@@ -431,7 +454,9 @@ void InvalidProfiles() {
   zero_groups.max_layer_groups = 0;
   auto zero_width = valid;
   zero_width.max_yield_decode_width = 0;
-  for (const auto& profile : {zero_pass, zero_groups, zero_width})
+  auto zero_unit = valid;
+  zero_unit.prefill_unit_tokens = 0;
+  for (const auto& profile : {zero_pass, zero_groups, zero_width, zero_unit})
     assert(Throws<std::invalid_argument>(
         [&] { Policy({.profile = profile, .incremental_prefill = true}); }));
 }
@@ -448,6 +473,7 @@ int main() {
   FirstBatchAssembles();
   WholePromptRunners();
   CustomUnit();
+  RunnerPrefillUnit();
   PrefillRateTracksRecentWork();
   ShortPassesFollowTheirContext();
   ProfiledPassesSplitByLayers();

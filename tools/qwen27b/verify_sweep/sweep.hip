@@ -27,9 +27,9 @@
 #include <string>
 #include <vector>
 
+#include "src/families/qwen/kernels/ops/gemm.hpp"
 #include "src/families/qwen/kernels/small_batch_gemm.hpp"
 #include "src/families/qwen/kernels/verify_gemm_27b.hpp"
-#include "src/families/qwen/kernels/ops/gemm.hpp"
 
 using gufo::core::GgmlType;
 
@@ -145,8 +145,8 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "unsupported type %d\n", type_id);
       return 1;
   }
-  if (batch < 2 || batch > 8 || k % 256 != 0) {
-    std::fprintf(stderr, "batch must be 2-8 and k a multiple of 256\n");
+  if (batch < 2 || batch > 64 || k % 256 != 0) {
+    std::fprintf(stderr, "batch must be 2-64 and k a multiple of 256\n");
     return 1;
   }
   const std::size_t bytes = m * (k / 256) * block_bytes;
@@ -186,9 +186,13 @@ int main(int argc, char** argv) {
   hipStream_t s;
   CHECK(hipStreamCreate(&s));
 
+  void* scratch = nullptr;
+  if (gufo::hip::VerifyWmma27Active(batch))
+    CHECK(hipMalloc(&scratch, gufo::hip::QuantizedActivationBytes(batch, k)));
   // The production path, as LaunchProjection takes it.
   const auto production = [&](const void* w, float* out) {
-    if (!gufo::hip::TryLaunchVerifyGemm27(type, w, x, out, batch, m, k, s))
+    if (!gufo::hip::TryLaunchVerifyGemm27(type, w, x, out, batch, m, k, s,
+                                          scratch))
       gufo::hip::LaunchBatchedQuantGEMMFp32(type, w, x, out, batch, m, k, s);
   };
   auto candidates = type == GgmlType::kQ4_K   ? ForBatch<GgmlType::kQ4_K>(batch)
@@ -208,8 +212,8 @@ int main(int argc, char** argv) {
        }});
 
   std::vector<float> reference(batch * m), got(batch * m);
-  const bool listed =
-      gufo::hip::TryLaunchVerifyGemm27(type, weights[0], x, y, batch, m, k, s);
+  const bool listed = gufo::hip::TryLaunchVerifyGemm27(type, weights[0], x, y,
+                                                       batch, m, k, s, scratch);
   if (!listed)
     gufo::hip::LaunchBatchedQuantGEMMFp32(type, weights[0], x, y, batch, m, k,
                                           s);
@@ -271,5 +275,7 @@ int main(int argc, char** argv) {
                 candidates[i].name.c_str(), t, bytes / (t * 1e3),
                 (base - t) / base * 100.0F);
   }
+  if (scratch)
+    CHECK(hipFree(scratch));
   return 0;
 }

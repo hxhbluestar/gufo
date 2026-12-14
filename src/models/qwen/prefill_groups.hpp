@@ -10,9 +10,9 @@
 
 namespace gufo::models::qwen {
 
-/// One scheduler prefill unit, `gufo::sched::kPrefillUnitTokens`, which a
-/// model may not include: a step of at most this many rows runs unsplit
-/// beside decoders. qwen27b_prefill_groups_test keeps the two equal.
+/// Default prompt unit and checkpoint granularity. Even when large
+/// accelerated passes are scheduled as a unit, an in-pass checkpoint keeps
+/// this smaller limit on the work after the captured frontier.
 inline constexpr std::size_t kPrefillUnitTokens = 512;
 
 /// The estimated time of one prompt pass of a prefill step.
